@@ -2,8 +2,9 @@ import {
   DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, TransactWriteCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import {
-  fingerprint, generateKeypair, isValidMailboxSlug, type Keypair,
+  fingerprint, generateKeypair, isValidContactSlug, isValidMailboxSlug, type Keypair,
 } from "@agent-identity/shared";
+import { ContactsRepo, type ContactRecord } from "@agent-identity/api";
 import { createHash, randomBytes } from "node:crypto";
 
 export async function createFleetKey(
@@ -169,6 +170,33 @@ export function tagAgent(
   ddb: DynamoDBDocumentClient, table: string, agentId: string, capability: string,
 ): Promise<void> {
   return setCapabilities(ddb, table, agentId, (caps) => caps.add(capability));
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Operator contact registry (CONTACT#<slug>): the direct-DDB counterpart of
+ *  the admin API routes. The registry is the ONLY set of addresses agents can
+ *  reach via POST /outbound, so additions go through operator tooling alone. */
+export async function setContact(
+  ddb: DynamoDBDocumentClient, table: string, slug: string, email: string,
+): Promise<void> {
+  if (!isValidContactSlug(slug))
+    throw new Error(`invalid contact slug "${slug}": must match ^[a-z][a-z0-9-]{0,31}$`);
+  if (!EMAIL_RE.test(email) || email.length > 254)
+    throw new Error(`invalid email "${email}"`);
+  await new ContactsRepo(ddb, table).put(slug, email);
+}
+
+export function listContacts(
+  ddb: DynamoDBDocumentClient, table: string,
+): Promise<ContactRecord[]> {
+  return new ContactsRepo(ddb, table).list();
+}
+
+export function removeContact(
+  ddb: DynamoDBDocumentClient, table: string, slug: string,
+): Promise<void> {
+  return new ContactsRepo(ddb, table).remove(slug);
 }
 
 export function untagAgent(
