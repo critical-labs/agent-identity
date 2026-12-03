@@ -155,3 +155,49 @@ describe("POST /outbound", () => {
     expect((await app.request(path, init)).status).toBe(201);
   });
 });
+
+describe("admin contact routes", () => {
+  const adm = { headers: { "x-admin-key": "adm-good" } };
+
+  it("PUT upserts a contact after validating slug and email", async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const res = await app.request("/admin/contacts/operator", {
+      method: "PUT",
+      headers: { ...adm.headers, "content-type": "application/json" },
+      body: JSON.stringify({ email: "mc@example.com" }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ slug: "operator", email: "mc@example.com" });
+    expect(deps.contacts.put).toHaveBeenCalledWith("operator", "mc@example.com");
+  });
+
+  it("PUT rejects bad slugs and bad emails", async () => {
+    const app = createApp(makeDeps());
+    const put = (slug: string, email: unknown) => app.request(`/admin/contacts/${slug}`, {
+      method: "PUT",
+      headers: { "x-admin-key": "adm-good", "content-type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    expect((await put("BadSlug", "a@b.co")).status).toBe(400);
+    expect((await put("ok", "not-an-email")).status).toBe(400);
+    expect((await put("ok", 7)).status).toBe(400);
+  });
+
+  it("GET lists contacts; DELETE removes", async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const list = await app.request("/admin/contacts", adm);
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ contacts: [operator] });
+    const del = await app.request("/admin/contacts/operator", { method: "DELETE", ...adm });
+    expect(del.status).toBe(200);
+    expect(deps.contacts.remove).toHaveBeenCalledWith("operator");
+  });
+
+  it("agent signatures never reach admin contact routes", async () => {
+    const app = createApp(makeDeps());
+    const res = await app.request("/admin/contacts", signed("GET", "/admin/contacts"));
+    expect([401, 403]).toContain(res.status);
+  });
+});

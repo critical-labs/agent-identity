@@ -103,6 +103,35 @@ export function createApp(deps: Deps, now: () => number = Date.now): Hono {
     return c.json({ agentId, capabilities });
   });
 
+  // Operator contact registry: the ONLY write path for destination addresses
+  // (plus mailctl, which talks to the table directly). Agents never reach
+  // these routes — adminKeyAuth above refuses everything but the admin key.
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  admin.put("/contacts/:slug", async (c) => {
+    const slug = c.req.param("slug");
+    if (!isValidContactSlug(slug)) return c.json({ error: "invalid slug" }, 400);
+    let email: unknown;
+    try {
+      email = ((await c.req.json()) as { email?: unknown }).email;
+    } catch {
+      return c.json({ error: "invalid body" }, 400);
+    }
+    if (typeof email !== "string" || email.length > 254 || !EMAIL_RE.test(email))
+      return c.json({ error: "invalid email" }, 400);
+    await deps.contacts.put(slug, email);
+    return c.json({ slug, email });
+  });
+
+  admin.get("/contacts", async (c) => c.json({ contacts: await deps.contacts.list() }));
+
+  admin.delete("/contacts/:slug", async (c) => {
+    const slug = c.req.param("slug");
+    if (!isValidContactSlug(slug)) return c.json({ error: "invalid slug" }, 400);
+    await deps.contacts.remove(slug);
+    return c.json({ deleted: slug });
+  });
+
   app.route("/admin", admin);
 
   // Public fleet tier — UNAUTHENTICATED BY DESIGN. Mounted, like /admin,
