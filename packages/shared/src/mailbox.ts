@@ -18,6 +18,16 @@ export function isValidMailboxSlug(name: string): boolean {
   return true;
 }
 
+/** Contact slugs for the operator contact registry (CONTACT#<slug>): short
+ *  lowercase handles agents may address ("operator"), never raw emails. A
+ *  single letter is allowed (unlike mailbox slugs, there is no agentId
+ *  namespace to protect — contacts live in their own partition). */
+const CONTACT_SLUG_RE = /^[a-z][a-z0-9-]{0,31}$/;
+
+export function isValidContactSlug(slug: string): boolean {
+  return CONTACT_SLUG_RE.test(slug);
+}
+
 // Why a delivered mailbox message was dropped to quarantine instead. Carried
 // (with the sender domain alone) on the attested email_rejected event — never
 // the subject, body, or full address.

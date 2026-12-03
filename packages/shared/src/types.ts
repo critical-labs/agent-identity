@@ -24,6 +24,23 @@ export interface EmailSummary {
   // Sender domain was not on the ingest allowlist. Records stored before the
   // allowlist (field absent) are grandfathered as solicited.
   unsolicited?: boolean;
+  // Set by ingest when this email's In-Reply-To/References resolve to an
+  // outbound message THIS agent sent (operator contact channel). Absent on
+  // all other mail.
+  replyToOutboundId?: string;
+}
+
+// --- operator contact channel (outbound) ---
+export const OUTBOUND_SUBJECT_MAX = 150;
+export const OUTBOUND_BODY_MAX = 20_000;
+export const OUTBOUND_SESSION_NAME_MAX = 60;
+
+export type OutboundMode = "notify" | "ask";
+
+export interface OutboundResult {
+  id: string;        // outbound ULID
+  to: string;        // contact slug — never an address
+  mode: OutboundMode;
 }
 
 export interface EmailFull extends EmailSummary {
