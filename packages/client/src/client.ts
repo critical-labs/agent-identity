@@ -3,7 +3,8 @@ import {
   type AgentStatusView, type BlobResult, type CommentResult, type CommitChangesSpec,
   type CommitResult, type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
-  type Keypair, type PrResult, type PrSpec, type PrUpdateSpec,
+  type Keypair, type OutboundMode, type OutboundResult,
+  type PrResult, type PrSpec, type PrUpdateSpec,
   type RegisterResponse, type RepoInfo, type RepoRef, type SyncResult,
 } from "@agent-identity/shared";
 
@@ -128,6 +129,23 @@ export class AgentIdentityClient {
 
   getEmail(id: string): Promise<EmailFull> {
     return this.request("GET", `/emails/${id}`);
+  }
+
+  /** Operator contact channel: send an email to a REGISTERED contact slug as
+   *  this identity. NON-BLOCKING by design — send, keep working, and pick the
+   *  reply up later (it arrives in this identity's mailbox tagged with
+   *  replyToOutboundId = the returned id). `to` omitted lets the server
+   *  default to "operator". */
+  sendOutbound(spec: {
+    to?: string; subject: string; body: string;
+    mode?: OutboundMode; sessionName?: string;
+  }): Promise<OutboundResult> {
+    return this.request("POST", "/outbound", JSON.stringify({
+      subject: spec.subject, body: spec.body,
+      ...(spec.to !== undefined ? { to: spec.to } : {}),
+      ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+      ...(spec.sessionName !== undefined ? { sessionName: spec.sessionName } : {}),
+    }));
   }
 
   forgeRepo(service: string, ref: RepoRef): Promise<RepoInfo> {
