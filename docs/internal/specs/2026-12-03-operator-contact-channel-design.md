@@ -78,7 +78,13 @@ outbound record.
 ### `POST /outbound` — agent-signature auth
 
 Request: `{ to?: string, subject: string, body: string,
-mode?: "notify" | "ask", channel?: "email" }`
+mode?: "notify" | "ask", channel?: "email", sessionName?: string }`
+
+`sessionName` is an optional caller-supplied label naming the session the
+send came from (e.g. the Claude Code session name or current task) — the
+MCP process cannot see its host session's name, so the calling agent
+passes it. Sanitized and capped server-side (60 chars, single line,
+square brackets stripped so it cannot spoof the subject tag).
 
 - `to` defaults to `"operator"`; must match a registered contact slug or
   the request fails 404 (no address echo in the error).
@@ -92,7 +98,8 @@ mode?: "notify" | "ask", channel?: "email" }`
 - Sends via SES v2 `SendEmail` (simple content):
   - From: `Agent <agentId> <<agentId>@<MAIL_DOMAIN>>`
   - To: the contact's registered address
-  - Subject: `[agent <agentId>] <subject>`
+  - Subject: `[agent <agentId>] <subject>`, or with a session name
+    `[agent <agentId> · <sessionName>] <subject>`
   - Body: plain text; a short footer notes mode and outbound id.
 - Writes the outbound record, the `OUTMSG#` mapping, and an activity-log
   entry (`outbound.sent`) so sends are attributable fleet events.
@@ -119,7 +126,7 @@ question. No match → stored exactly as today.
 
 ## MCP tool surface (packages/mcp)
 
-- **New tool `contact_operator`**: `{ subject, body, mode?, to? }` →
+- **New tool `contact_operator`**: `{ subject, body, mode?, sessionName?, to? }` →
   calls `POST /outbound`; `to` defaults to the `AGENT_IDENTITY_CONTACT`
   env var when set, else `"operator"`. Returns `{ outboundId }` and, for
   `mode: "ask"`, instructs the agent to continue working and check for
