@@ -46,6 +46,9 @@ export interface ForgeCommitFile {
 export interface WaitArgs {
   fromContains?: string;
   subjectContains?: string;
+  /** Match only replies to a contact_operator send: the outbound id it
+   *  returned (summaries carry it as replyToOutboundId). */
+  replyTo?: string;
   timeoutSeconds: number;
   includeUnauthenticated?: boolean;
 }
@@ -68,7 +71,11 @@ const untrusted = <T extends object>(v: T): Untrusted<T> =>
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function makeTools(manager: ClaimManager, env: ForgeEnv = defaultForgeEnv) {
+export function makeTools(
+  manager: ClaimManager,
+  env: ForgeEnv = defaultForgeEnv,
+  opts: { defaultContact?: string } = {},
+) {
   // Turn one add/modify into a change. GitHub streams disk bytes through a
   // blob (blobSha) so no single request carries the whole file; GitLab has no
   // blob object and carries content inline, base64-encoded, in the commit.
@@ -126,6 +133,32 @@ export function makeTools(manager: ClaimManager, env: ForgeEnv = defaultForgeEnv
       }
     },
 
+    // Operator contact channel. NON-BLOCKING: the reply, when one comes,
+    // lands in this identity's mailbox tagged replyToOutboundId.
+    async contactOperator(args: {
+      subject: string; body: string; mode?: "notify" | "ask";
+      sessionName?: string; to?: string;
+    }) {
+      try {
+        const to = args.to ?? opts.defaultContact;
+        const result = await manager.client().sendOutbound({
+          subject: args.subject, body: args.body,
+          ...(to !== undefined ? { to } : {}),
+          ...(args.mode !== undefined ? { mode: args.mode } : {}),
+          ...(args.sessionName !== undefined ? { sessionName: args.sessionName } : {}),
+        });
+        if (args.mode === "ask") {
+          return {
+            ...result,
+            next: `Reply expected but DO NOT block on it: continue working and check at natural pauses with wait_for_email {replyTo: "${result.id}", timeoutSeconds: <short>} or list_emails (replies carry replyToOutboundId: "${result.id}").`,
+          };
+        }
+        return result;
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    },
+
     listEmails(opts: { since?: string; limit?: number; includeUnauthenticated?: boolean }) {
       return manager.client().listEmails(opts);
     },
@@ -144,6 +177,7 @@ export function makeTools(manager: ClaimManager, env: ForgeEnv = defaultForgeEnv
       // e.g. while a human finishes a signup form the agent asked them to fill.
       const since = new Date(Date.now() - 900_000).toISOString();
       const matches = (e: EmailSummary) =>
+        (!args.replyTo || e.replyToOutboundId === args.replyTo) &&
         (!args.fromContains || e.from.toLowerCase().includes(args.fromContains.toLowerCase())) &&
         (!args.subjectContains || e.subject.toLowerCase().includes(args.subjectContains.toLowerCase()));
       // Transient failures (esp. shared-bucket 429s) must not abort a long
