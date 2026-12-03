@@ -57,7 +57,9 @@ identities into the machine-local pool),
 
 ### MCP tools
 
-Call `ensure_identity` at the start of every session — it claims an identity from the local pool (creating one if the pool is empty), registers with the server (idempotent), and returns your `agentId` and `address`. The other tools are `list_emails` (returns summaries with id, from, subject, receivedAt), `get_email` (returns full text body and extracted links for a given id), `wait_for_email` (polls until a matching message arrives; when the timeout elapses it returns `{timedOut: true}` as a clean result, not an error), and `identity_status` (shows what this session holds and what is free in the pool). Following links in retrieved emails is the agent's own job — the server does not fetch URLs.
+Call `ensure_identity` at the start of every session — it claims an identity from the local pool (creating one if the pool is empty), registers with the server (idempotent), and returns your `agentId` and `address`. The other tools are `list_emails` (returns summaries with id, from, subject, receivedAt), `get_email` (returns full text body and extracted links for a given id), `wait_for_email` (polls until a matching message arrives; when the timeout elapses it returns `{timedOut: true}` as a clean result, not an error), and `identity_status` (shows what this session holds and what is free in the pool).
+
+`contact_operator` emails a registered operator contact as this identity (subject tagged `[agent <id> · <sessionName>]`); it is non-blocking — keep working and pick the reply up later via `wait_for_email` with `replyTo: <the returned id>` or `list_emails` (replies carry `replyToOutboundId`). Recipients are operator-registered contact slugs only, never raw addresses. Set `AGENT_IDENTITY_CONTACT=<slug>` in the MCP server env to pin a session to a different registered contact; see [docs/ops-mailboxes.md](docs/ops-mailboxes.md) for registering contacts and the one-time outbound deliverability setup. Following links in retrieved emails is the agent's own job — the server does not fetch URLs.
 
 ### Session identity claiming
 
