@@ -1,20 +1,36 @@
 import {
-  fingerprint, projectPublicEvent, publicView, redactAddress, sanitizeActivityText,
-  sanitizeAttestedEvent, sanitizeMailText, STATUS_LABEL_MAX, STATUS_STATES, TASK_NOTE_MAX,
+  fingerprint, isValidContactSlug, OUTBOUND_BODY_MAX, OUTBOUND_SESSION_NAME_MAX,
+  OUTBOUND_SUBJECT_MAX, projectPublicEvent, publicView, redactAddress, sanitizeActivityText,
+  sanitizeAttestedEvent, sanitizeMailText, STATUS_LABEL_MAX, STATUS_STATES, TASK_NOTE_MAX, ulid,
   type ActivityEvent, type AgentStatusState,
 } from "@agent-identity/shared";
 import { Hono } from "hono";
 import { adminKeyAuth, signatureAuth } from "./auth.js";
 import type { ActivityRepo } from "./db/activity.js";
 import type { AgentsRepo } from "./db/agents.js";
+import type { ContactsRepo } from "./db/contacts.js";
 import { InvalidCursorError, type EmailsRepo } from "./db/emails.js";
 import type { NoncesRepo } from "./db/nonces.js";
+import type { OutboundRepo } from "./db/outbound.js";
 
 export interface Deps {
   agents: AgentsRepo;
   emails: EmailsRepo;
   activity: ActivityRepo;
   nonces: NoncesRepo;
+  contacts: Pick<ContactsRepo, "get" | "put" | "list" | "remove">;
+  outbound: Pick<OutboundRepo, "putOutbound" | "countSince">;
+  /** SES v2 send, injected like readBody so the dev server can stub it.
+   *  From is derived SERVER-SIDE from the authenticated agentId — no caller
+   *  input reaches the From line. */
+  sendEmail: (args: {
+    from: string; fromName: string; to: string; subject: string; body: string;
+  }) => Promise<{ sesMessageId: string }>;
+  /** Per-identity outbound email caps (OUTBOUND_HOURLY_LIMIT /
+   *  OUTBOUND_DAILY_LIMIT): they bound a runaway or hijacked session's blast
+   *  radius at the operator's inbox. */
+  outboundHourlyLimit: number;
+  outboundDailyLimit: number;
   readBody: (s3Key: string) => Promise<{ text: string; html?: string; links: string[] }>;
   fleetKeyRequired: boolean;
   /** Normalized repo allowlist for the UNAUTHENTICATED public fleet tier
@@ -271,6 +287,77 @@ export function createApp(deps: Deps, now: () => number = Date.now): Hono {
       return c.json({ ...rest, ...body });
     }
     return c.json(rest);
+  });
+
+  // Operator contact channel (docs/internal/specs/2026-12-03-operator-contact-
+  // channel-design.md). Recipients are REGISTERED CONTACT SLUGS only: the
+  // registry is written solely through admin-key paths, so no agent input can
+  // introduce a new destination address, and no response or error ever echoes
+  // one. From is derived from the authenticated agentId — the identity's own
+  // mailbox address — so a plain reply routes back through the inbound
+  // pipeline and correlates via the OUTMSG mapping written here.
+  app.post("/outbound", async (c) => {
+    const { agentId, address } = c.get("agent");
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    if (!b) return c.json({ error: "invalid_request" }, 400);
+    if (b.channel !== undefined && b.channel !== "email")
+      return c.json({ error: "only the email channel is supported" }, 400);
+    const mode = b.mode === undefined ? "notify" : b.mode;
+    if (mode !== "notify" && mode !== "ask")
+      return c.json({ error: "mode must be notify or ask" }, 400);
+    if (typeof b.subject !== "string" || b.subject.trim().length === 0)
+      return c.json({ error: "subject must be a non-empty string" }, 400);
+    if (typeof b.body !== "string" || b.body.trim().length === 0)
+      return c.json({ error: "body must be a non-empty string" }, 400);
+    if (b.sessionName !== undefined && typeof b.sessionName !== "string")
+      return c.json({ error: "sessionName must be a string" }, 400);
+    const to = b.to === undefined ? "operator" : b.to;
+    // Invalid shape and unregistered slug answer identically: no shape oracle.
+    if (typeof to !== "string" || !isValidContactSlug(to))
+      return c.json({ error: "unknown contact" }, 404);
+    const contact = await deps.contacts.get(to);
+    if (!contact) return c.json({ error: "unknown contact" }, 404);
+
+    const nowMs = now();
+    if (await deps.outbound.countSince(agentId, nowMs - 3_600_000) >= deps.outboundHourlyLimit)
+      return c.json({ error: "rate limited", window: "hour" }, 429);
+    if (await deps.outbound.countSince(agentId, nowMs - 86_400_000) >= deps.outboundDailyLimit)
+      return c.json({ error: "rate limited", window: "day" }, 429);
+
+    const subject = sanitizeActivityText(b.subject, OUTBOUND_SUBJECT_MAX);
+    const body = sanitizeMailText(b.body).slice(0, OUTBOUND_BODY_MAX);
+    // Square brackets stripped so a session name cannot spoof the subject tag.
+    const sessionName = b.sessionName
+      ? sanitizeActivityText(b.sessionName, OUTBOUND_SESSION_NAME_MAX).replace(/[[\]]/g, "").trim()
+      : undefined;
+    const tag = sessionName ? `[agent ${agentId} · ${sessionName}]` : `[agent ${agentId}]`;
+    const id = ulid(nowMs);
+    const sentAt = new Date(nowMs).toISOString();
+
+    const { sesMessageId } = await deps.sendEmail({
+      from: address,
+      fromName: `Agent ${agentId}`,
+      to: contact.email,
+      subject: `${tag} ${subject}`,
+      body: `${body}\n\n--\nagent ${agentId} · ${mode}`
+        + `${sessionName ? ` · ${sessionName}` : ""} · outbound ${id}\n`
+        + "Reply to this email to reach the agent.",
+    });
+    await deps.outbound.putOutbound(agentId, {
+      id, to, subject, body, mode, channel: "email", sesMessageId,
+      ...(sessionName ? { sessionName } : {}), sentAt,
+    });
+    try {
+      await deps.activity.putEvent(sanitizeAttestedEvent({
+        agentId, ts: sentAt, class: "attested", type: "email_sent",
+        summary: `email sent to contact ${to}`,
+        detail: { contact: to, mode, outboundId: id },
+      }));
+    } catch {
+      // The email is already sent and recorded; a ledger outage must not
+      // turn a delivered send into an error.
+    }
+    return c.json({ id, to, mode }, 201);
   });
 
   // Claimed self-reports ONLY. The class is set server-side, unconditionally:

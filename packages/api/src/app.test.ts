@@ -52,6 +52,22 @@ function makeDeps(overrides: Record<string, unknown> = {}): Deps {
       ...overrides,
     } as never,
     nonces: permissiveNonces,
+    contacts: {
+      get: vi.fn(async () => undefined),
+      put: vi.fn(async () => {}),
+      list: vi.fn(async () => []),
+      remove: vi.fn(async () => {}),
+      ...overrides,
+    } as never,
+    outbound: {
+      putOutbound: vi.fn(async () => {}),
+      countSince: vi.fn(async () => 0),
+      ...overrides,
+    } as never,
+    sendEmail: (overrides.sendEmail as Deps["sendEmail"])
+      ?? vi.fn(async () => ({ sesMessageId: "ses-test" })),
+    outboundHourlyLimit: (overrides.outboundHourlyLimit as number) ?? 10,
+    outboundDailyLimit: (overrides.outboundDailyLimit as number) ?? 50,
     readBody: vi.fn(async () => ({ text: "overflow", html: undefined, links: [] })),
     fleetKeyRequired: true,
     publicRepos: [],
