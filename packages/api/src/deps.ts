@@ -3,8 +3,10 @@ import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { Deps } from "./app.js";
 import { ActivityRepo } from "./db/activity.js";
 import { AgentsRepo } from "./db/agents.js";
+import { ContactsRepo } from "./db/contacts.js";
 import { EmailsRepo } from "./db/emails.js";
 import { NoncesRepo } from "./db/nonces.js";
+import { OutboundRepo } from "./db/outbound.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -17,10 +19,11 @@ const required = (env: Env, key: string): string => {
 /** The one env → Deps mapping, shared by the Lambda entry and the local dev
  *  server so the two cannot drift. Clients and the body reader are injected:
  *  only the Lambda reads overflow bodies from S3. */
-export function buildDeps({ env, ddb, readBody }: {
+export function buildDeps({ env, ddb, readBody, sendEmail }: {
   env: Env;
   ddb: DynamoDBDocumentClient;
   readBody: Deps["readBody"];
+  sendEmail: Deps["sendEmail"];
 }): Deps {
   const table = required(env, "TABLE_NAME");
   const domain = required(env, "MAIL_DOMAIN");
@@ -31,6 +34,13 @@ export function buildDeps({ env, ddb, readBody }: {
     emails: new EmailsRepo(ddb, table, retentionDays),
     activity: new ActivityRepo(ddb, table, retentionDays),
     nonces: new NoncesRepo(ddb, table),
+    contacts: new ContactsRepo(ddb, table),
+    outbound: new OutboundRepo(ddb, table, retentionDays),
+    sendEmail,
+    // Per-identity outbound email caps. Operator-tunable; the defaults bound
+    // a runaway or hijacked session's blast radius at the operator's inbox.
+    outboundHourlyLimit: Number(env.OUTBOUND_HOURLY_LIMIT ?? "10"),
+    outboundDailyLimit: Number(env.OUTBOUND_DAILY_LIMIT ?? "50"),
     readBody,
     fleetKeyRequired: env.FLEET_KEY_REQUIRED !== "false",
     // The fleet mail routes redact ANY address at this domain: the viewer

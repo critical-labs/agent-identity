@@ -22,6 +22,12 @@ const deps = buildDeps({
   ddb: DynamoDBDocumentClient.from(client),
   // Only oversized bodies live in S3, and there is no S3 locally.
   readBody: async () => ({ text: "[stored in S3 — not available in the local dev server]", links: [] }),
+  // No SES locally: log and mint a fake id so the full round-trip (send →
+  // OUTMSG mapping → simulated reply) is testable against the dev server.
+  sendEmail: async ({ to, subject }) => {
+    console.log(`[dev] outbound email (suppressed) → ${to}: ${subject}`);
+    return { sesMessageId: `dev-${Date.now()}` };
+  },
 });
 
 const table = process.env.TABLE_NAME!;
