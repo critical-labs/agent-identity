@@ -19,6 +19,12 @@ export interface IngestDeps {
   /** Attested activity ledger. Optional so a self-hoster's ingest keeps
    *  working mid-upgrade before the ledger exists. */
   activity?: Pick<ActivityRepo, "putEvent">;
+  /** Outbound reverse index (operator contact channel). Optional so a
+   *  self-hoster's ingest keeps working mid-upgrade before the API ships it. */
+  outbound?: {
+    getByMessageId(sesMessageId: string):
+      Promise<{ agentId: string; outboundId: string } | undefined>;
+  };
   maxInlineBodyBytes: number;
   /** Sender domains whose mail delivers unflagged; anything else is stored
    *  with unsolicited: true and hidden from default reads. */
@@ -75,24 +81,56 @@ async function writeAttested(
   }
 }
 
+// "<ses-abc@email.amazonses.com>" → "ses-abc": the OUTMSG key is the SES
+// MessageId (the header's local part), so the domain SES appends is irrelevant.
+const messageIdToken = (s: string): string =>
+  s.trim().replace(/^</, "").replace(/>$/, "").split("@")[0];
+
+// Operator contact channel: correlate ONLY authenticated mail (DMARC PASS
+// binds the From the operator replied from) and ONLY to the destination
+// agent's own outbound — a mapping owned by another agent never tags this
+// mailbox's mail.
+async function findReplyCorrelation(
+  deps: IngestDeps, agentId: string, parsed: ParsedEmail, authenticated: boolean,
+): Promise<string | undefined> {
+  if (!deps.outbound || !authenticated) return undefined;
+  const tokens = new Set(
+    [parsed.inReplyTo, ...parsed.references]
+      .filter((s): s is string => typeof s === "string")
+      .map(messageIdToken).filter(Boolean),
+  );
+  for (const token of tokens) {
+    const hit = await deps.outbound.getByMessageId(token);
+    if (hit && hit.agentId === agentId) return hit.outboundId;
+  }
+  return undefined;
+}
+
 // Existing #83-#86 numeric-agent behavior, untouched: fail-open delivery with
 // an unsolicited FLAG for non-allowlisted senders, and an attested
 // email_received event only for authenticated, allowlisted mail.
 async function deliverToAgent(
   deps: IngestDeps, agent: AgentRecord, parsed: ParsedEmail, ctx: DeliveryContext,
 ): Promise<void> {
-  const unsolicited = !deps.senderAllowlist.some((d) => matchesSenderDomain(parsed.from, d));
+  // DMARC PASS is the ONLY SES verdict that binds the authenticated identifier
+  // to the From domain; SES exposes no d= domain, so bare DKIM PASS cannot be
+  // validated against From and must not mint attested provenance (issue #114).
+  const senderAuthenticated = ctx.auth?.dmarc === "PASS";
+  const replyToOutboundId =
+    await findReplyCorrelation(deps, agent.agentId, parsed, senderAuthenticated);
+  // A correlated reply is mail the agent ASKED FOR: solicited by construction,
+  // whatever the sender domain — the operator's own mailbox is rarely on the
+  // machine allowlist (github.com, gitlab.com).
+  const unsolicited = replyToOutboundId === undefined
+    && !deps.senderAllowlist.some((d) => matchesSenderDomain(parsed.from, d));
   await storeEmail(deps, agent.agentId, parsed, {
     messageId: ctx.messageId,
     from: parsed.from, subject: parsed.subject,
     receivedAt: ctx.timestamp, links: parsed.links, rawS3Key: ctx.rawS3Key,
     ...(ctx.auth ? { auth: ctx.auth } : {}),
     ...(unsolicited ? { unsolicited: true } : {}),
+    ...(replyToOutboundId ? { replyToOutboundId } : {}),
   });
-  // DMARC PASS is the ONLY SES verdict that binds the authenticated identifier
-  // to the From domain; SES exposes no d= domain, so bare DKIM PASS cannot be
-  // validated against From and must not mint attested provenance (issue #114).
-  const senderAuthenticated = ctx.auth?.dmarc === "PASS";
   if (!unsolicited && senderAuthenticated) {
     const domain = senderDomain(parsed.from);
     if (domain) {
@@ -220,6 +258,7 @@ import {
   ActivityRepo as ActivityRepoImpl,
   AgentsRepo as AgentsRepoImpl,
   EmailsRepo as EmailsRepoImpl,
+  OutboundRepo as OutboundRepoImpl,
 } from "@agent-identity/api";
 import type { SESEvent } from "aws-lambda";
 
@@ -253,6 +292,7 @@ export function makeLambdaDeps(): IngestDeps {
     agents: new AgentsRepoImpl(ddb, table, domain),
     emails: new EmailsRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
     activity: new ActivityRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
+    outbound: new OutboundRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
     maxInlineBodyBytes: 300_000,
     // Default mirrors the stack's senderAllowlist context default, so a
     // self-hoster running without the env var still gets the forge domains.

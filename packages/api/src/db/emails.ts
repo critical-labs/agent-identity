@@ -18,6 +18,9 @@ export interface NewEmail {
   bodyS3Key?: string;
   auth?: EmailAuthVerdicts;
   unsolicited?: boolean;
+  // Operator contact channel: this inbound mail is an authenticated reply to
+  // an outbound message this same agent sent (set by ingest, never by agents).
+  replyToOutboundId?: string;
 }
 
 export class InvalidCursorError extends Error {}
@@ -91,6 +94,7 @@ export class EmailsRepo {
         // Pre-verdict records have no auth attribute; undefined drops from JSON
         auth: i.auth as EmailAuthVerdicts | undefined,
         unsolicited: i.unsolicited as boolean | undefined,
+        replyToOutboundId: i.replyToOutboundId as string | undefined,
       })),
       cursor: res.LastEvaluatedKey
         ? Buffer.from(JSON.stringify(res.LastEvaluatedKey)).toString("base64url")
@@ -115,6 +119,7 @@ export class EmailsRepo {
       auth: Item.auth as EmailAuthVerdicts | undefined,
       // Direct fetch by id is deliberate, so the flag is carried, not filtered.
       unsolicited: Item.unsolicited as boolean | undefined,
+      replyToOutboundId: Item.replyToOutboundId as string | undefined,
     };
   }
 }
