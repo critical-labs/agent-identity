@@ -231,3 +231,31 @@ describe("cost budget", () => {
       });
   });
 });
+
+describe("outbound email (operator contact channel)", () => {
+  it("grants the API ses:SendEmail scoped to the domain identity only", () => {
+    synth().hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([Match.objectLike({
+          Action: "ses:SendEmail",
+          Resource: Match.objectLike({
+            "Fn::Join": Match.arrayWith([Match.arrayWith([
+              Match.stringLikeRegexp(":identity/mail.example.com$"),
+            ])]),
+          }),
+        })]),
+      }),
+    });
+  });
+
+  it("defaults the outbound rate-limit env", () => {
+    synth().hasResourceProperties("AWS::Lambda::Function", {
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          OUTBOUND_HOURLY_LIMIT: "10",
+          OUTBOUND_DAILY_LIMIT: "50",
+        }),
+      }),
+    });
+  });
+});
