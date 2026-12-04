@@ -233,16 +233,26 @@ describe("cost budget", () => {
 });
 
 describe("outbound email (operator contact channel)", () => {
-  it("grants the API ses:SendEmail scoped to the domain identity only", () => {
+  it("grants the API ses:SendEmail on the domain identity AND its parent (SES subdomain coverage)", () => {
+    // SES resolves the send against whichever covering identity is verified:
+    // mail.example.com itself, or the parent example.com. Both must be
+    // granted or a parent-verified deployment gets AccessDenied in prod.
     synth().hasResourceProperties("AWS::IAM::Policy", {
       PolicyDocument: Match.objectLike({
         Statement: Match.arrayWith([Match.objectLike({
           Action: "ses:SendEmail",
-          Resource: Match.objectLike({
-            "Fn::Join": Match.arrayWith([Match.arrayWith([
-              Match.stringLikeRegexp(":identity/mail.example.com$"),
-            ])]),
-          }),
+          Resource: Match.arrayWith([
+            Match.objectLike({
+              "Fn::Join": Match.arrayWith([Match.arrayWith([
+                Match.stringLikeRegexp(":identity/mail.example.com$"),
+              ])]),
+            }),
+            Match.objectLike({
+              "Fn::Join": Match.arrayWith([Match.arrayWith([
+                Match.stringLikeRegexp(":identity/example.com$"),
+              ])]),
+            }),
+          ]),
         })]),
       }),
     });
