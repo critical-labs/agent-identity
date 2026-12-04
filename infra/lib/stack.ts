@@ -114,10 +114,22 @@ export class AgentIdentityStack extends Stack {
         // holding the fleet key can then mint identities born with these
         // capabilities, so list only what every fleet-key holder may have.
         AUTO_CAPABILITIES: this.node.tryGetContext("autoCapabilities") ?? "",
+        // Outbound email caps (operator contact channel): per identity, plus
+        // a fleet-wide daily total so per-identity caps cannot be multiplied
+        // by minting identities.
+        OUTBOUND_HOURLY_LIMIT: this.node.tryGetContext("outboundHourlyLimit") ?? "10",
+        OUTBOUND_DAILY_LIMIT: this.node.tryGetContext("outboundDailyLimit") ?? "50",
+        OUTBOUND_FLEET_DAILY_LIMIT: this.node.tryGetContext("outboundFleetDailyLimit") ?? "200",
       },
     });
     table.grantReadWriteData(apiFn);
     bucket.grantRead(apiFn);
+    // Operator contact channel: the API sends as <agentId>@<domain>. The
+    // domain identity covers every local part; scope the grant to it alone.
+    apiFn.addToRolePolicy(new PolicyStatement({
+      actions: ["ses:SendEmail"],
+      resources: [`arn:aws:ses:${this.region}:${this.account}:identity/${props.domain}`],
+    }));
 
     const httpApi = new HttpApi(this, "HttpApi", {
       defaultIntegration: new HttpLambdaIntegration("ApiInt", apiFn),

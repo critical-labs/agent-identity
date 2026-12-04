@@ -327,3 +327,32 @@ describe("forge methods", () => {
   });
 
 });
+
+describe("sendOutbound", () => {
+  it("POSTs /outbound with only the provided fields", async () => {
+    const fetchMock = makeFetch({ id: "OUT1", to: "operator", mode: "ask" });
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    const res = await client.sendOutbound({
+      subject: "s", body: "b", mode: "ask", sessionName: "triage",
+    });
+    expect(res).toEqual({ id: "OUT1", to: "operator", mode: "ask" });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.example/outbound");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      subject: "s", body: "b", mode: "ask", sessionName: "triage",
+    });
+  });
+
+  it("omits optional fields entirely when unset", async () => {
+    const fetchMock = makeFetch({ id: "OUT1", to: "operator", mode: "notify" });
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    await client.sendOutbound({ subject: "s", body: "b" });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({ subject: "s", body: "b" });
+  });
+});

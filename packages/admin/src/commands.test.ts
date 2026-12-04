@@ -1,9 +1,9 @@
-import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { fingerprint } from "@agent-identity/shared";
 import { mockClient } from "aws-sdk-client-mock";
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createAdminKey, createFleetKey, createMailbox, createViewerKey, listAgents, revokeAgent, tagAgent, untagAgent } from "./commands.js";
+import { createAdminKey, createFleetKey, createMailbox, createViewerKey, listAgents, listContacts, removeContact, revokeAgent, setContact, tagAgent, untagAgent } from "./commands.js";
 
 const ddb = mockClient(DynamoDBDocumentClient);
 beforeEach(() => ddb.reset());
@@ -188,5 +188,33 @@ describe("tagAgent / untagAgent", () => {
     ddb.on(GetCommand).resolves({});
     await expect(tagAgent(ddb as never, "tbl", "000000", "github"))
       .rejects.toThrow(/no agent with id 000000/);
+  });
+});
+
+describe("contacts", () => {
+  it("setContact validates slug and email then writes the CONTACT item", async () => {
+    ddb.on(PutCommand).resolves({});
+    await setContact(ddb as never, "tbl", "operator", "op@example.com");
+    const item = ddb.commandCalls(PutCommand)[0].args[0].input.Item!;
+    expect(item).toMatchObject({
+      PK: "CONTACT", SK: "CONTACT#operator", slug: "operator", email: "op@example.com",
+    });
+    await expect(setContact(ddb as never, "tbl", "Bad Slug", "op@example.com"))
+      .rejects.toThrow(/slug/);
+    await expect(setContact(ddb as never, "tbl", "ok", "nope")).rejects.toThrow(/email/);
+  });
+
+  it("listContacts and removeContact round-trip", async () => {
+    ddb.on(QueryCommand).resolves({
+      Items: [{ PK: "CONTACT", SK: "CONTACT#operator", slug: "operator", email: "op@example.com", createdAt: "t" }],
+    });
+    expect(await listContacts(ddb as never, "tbl")).toEqual([
+      { slug: "operator", email: "op@example.com", createdAt: "t" },
+    ]);
+    ddb.on(DeleteCommand).resolves({});
+    await removeContact(ddb as never, "tbl", "operator");
+    expect(ddb.commandCalls(DeleteCommand)[0].args[0].input.Key).toEqual({
+      PK: "CONTACT", SK: "CONTACT#operator",
+    });
   });
 });

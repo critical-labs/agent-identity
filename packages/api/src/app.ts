@@ -1,20 +1,39 @@
 import {
-  fingerprint, projectPublicEvent, publicView, redactAddress, sanitizeActivityText,
-  sanitizeAttestedEvent, sanitizeMailText, STATUS_LABEL_MAX, STATUS_STATES, TASK_NOTE_MAX,
+  fingerprint, isValidContactSlug, OUTBOUND_BODY_MAX, OUTBOUND_SESSION_NAME_MAX,
+  OUTBOUND_SUBJECT_MAX, projectPublicEvent, publicView, redactAddress, sanitizeActivityText,
+  sanitizeAttestedEvent, sanitizeMailText, STATUS_LABEL_MAX, STATUS_STATES, TASK_NOTE_MAX, ulid,
   type ActivityEvent, type AgentStatusState,
 } from "@agent-identity/shared";
 import { Hono } from "hono";
 import { adminKeyAuth, signatureAuth } from "./auth.js";
 import type { ActivityRepo } from "./db/activity.js";
 import type { AgentsRepo } from "./db/agents.js";
+import type { ContactsRepo } from "./db/contacts.js";
 import { InvalidCursorError, type EmailsRepo } from "./db/emails.js";
 import type { NoncesRepo } from "./db/nonces.js";
+import type { OutboundRepo } from "./db/outbound.js";
 
 export interface Deps {
   agents: AgentsRepo;
   emails: EmailsRepo;
   activity: ActivityRepo;
   nonces: NoncesRepo;
+  contacts: Pick<ContactsRepo, "get" | "put" | "list" | "remove">;
+  outbound: Pick<OutboundRepo, "putOutbound" | "consumeSlot">;
+  /** SES v2 send, injected like readBody so the dev server can stub it.
+   *  From is derived SERVER-SIDE from the authenticated agentId — no caller
+   *  input reaches the From line. */
+  sendEmail: (args: {
+    from: string; fromName: string; to: string; subject: string; body: string;
+  }) => Promise<{ sesMessageId: string }>;
+  /** Per-identity outbound email caps (OUTBOUND_HOURLY_LIMIT /
+   *  OUTBOUND_DAILY_LIMIT): they bound a runaway or hijacked session's blast
+   *  radius at the operator's inbox. The fleet cap (OUTBOUND_FLEET_DAILY_LIMIT)
+   *  bounds the TOTAL across identities — per-identity caps alone multiply by
+   *  however many identities a fleet-key holder can mint. */
+  outboundHourlyLimit: number;
+  outboundDailyLimit: number;
+  outboundFleetDailyLimit: number;
   readBody: (s3Key: string) => Promise<{ text: string; html?: string; links: string[] }>;
   fleetKeyRequired: boolean;
   /** Normalized repo allowlist for the UNAUTHENTICATED public fleet tier
@@ -85,6 +104,35 @@ export function createApp(deps: Deps, now: () => number = Date.now): Hono {
     const capabilities = await deps.agents.removeCapability(agentId, capability);
     if (!capabilities) return c.json({ error: "not found" }, 404);
     return c.json({ agentId, capabilities });
+  });
+
+  // Operator contact registry: the ONLY write path for destination addresses
+  // (plus mailctl, which talks to the table directly). Agents never reach
+  // these routes — adminKeyAuth above refuses everything but the admin key.
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  admin.put("/contacts/:slug", async (c) => {
+    const slug = c.req.param("slug");
+    if (!isValidContactSlug(slug)) return c.json({ error: "invalid slug" }, 400);
+    let email: unknown;
+    try {
+      email = ((await c.req.json()) as { email?: unknown }).email;
+    } catch {
+      return c.json({ error: "invalid body" }, 400);
+    }
+    if (typeof email !== "string" || email.length > 254 || !EMAIL_RE.test(email))
+      return c.json({ error: "invalid email" }, 400);
+    await deps.contacts.put(slug, email);
+    return c.json({ slug, email });
+  });
+
+  admin.get("/contacts", async (c) => c.json({ contacts: await deps.contacts.list() }));
+
+  admin.delete("/contacts/:slug", async (c) => {
+    const slug = c.req.param("slug");
+    if (!isValidContactSlug(slug)) return c.json({ error: "invalid slug" }, 400);
+    await deps.contacts.remove(slug);
+    return c.json({ deleted: slug });
   });
 
   app.route("/admin", admin);
@@ -271,6 +319,115 @@ export function createApp(deps: Deps, now: () => number = Date.now): Hono {
       return c.json({ ...rest, ...body });
     }
     return c.json(rest);
+  });
+
+  // Operator contact channel (docs/internal/specs/2026-12-03-operator-contact-
+  // channel-design.md). Recipients are REGISTERED CONTACT SLUGS only: the
+  // registry is written solely through admin-key paths, so no agent input can
+  // introduce a new destination address, and no response or error ever echoes
+  // one. From is derived from the authenticated agentId — the identity's own
+  // mailbox address — so a plain reply routes back through the inbound
+  // pipeline and correlates via the OUTMSG mapping written here.
+  app.post("/outbound", async (c) => {
+    const { agentId, address } = c.get("agent");
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    if (!b) return c.json({ error: "invalid_request" }, 400);
+    if (b.channel !== undefined && b.channel !== "email")
+      return c.json({ error: "only the email channel is supported" }, 400);
+    const mode = b.mode === undefined ? "notify" : b.mode;
+    if (mode !== "notify" && mode !== "ask")
+      return c.json({ error: "mode must be notify or ask" }, 400);
+    if (typeof b.subject !== "string" || b.subject.trim().length === 0)
+      return c.json({ error: "subject must be a non-empty string" }, 400);
+    if (typeof b.body !== "string" || b.body.trim().length === 0)
+      return c.json({ error: "body must be a non-empty string" }, 400);
+    if (b.sessionName !== undefined && typeof b.sessionName !== "string")
+      return c.json({ error: "sessionName must be a string" }, 400);
+    const to = b.to === undefined ? "operator" : b.to;
+    // Invalid shape and unregistered slug answer identically: no shape oracle.
+    if (typeof to !== "string" || !isValidContactSlug(to))
+      return c.json({ error: "unknown contact" }, 404);
+    const contact = await deps.contacts.get(to);
+    if (!contact) return c.json({ error: "unknown contact" }, 404);
+
+    // Atomic window counters (conditional ADD), not read-then-send counts: N
+    // concurrent requests cannot all observe "under the cap" — exactly `limit`
+    // slots exist per window, whatever the parallelism. Fixed buckets, not
+    // sliding windows; a slot consumed by a request a LATER check rejects is
+    // deliberately not refunded (fail closed, and refund logic would reopen a
+    // race). 429s carry the bucket's reset so callers can back off honestly.
+    const nowMs = now();
+    const DAY_S = 86_400;
+    const tooMany = (window: string, bucketMs: number) => {
+      const retryAfterSeconds = Math.max(1, Math.ceil(
+        ((Math.floor(nowMs / bucketMs) + 1) * bucketMs - nowMs) / 1000));
+      return c.json({ error: "rate limited", window, retryAfterSeconds }, 429, {
+        "retry-after": String(retryAfterSeconds),
+      });
+    };
+    const hourBucket = `h${Math.floor(nowMs / 3_600_000)}`;
+    const dayBucket = `d${Math.floor(nowMs / 86_400_000)}`;
+    if (!(await deps.outbound.consumeSlot(
+      agentId, hourBucket, deps.outboundHourlyLimit, nowMs, 2 * 3_600)))
+      return tooMany("hour", 3_600_000);
+    if (!(await deps.outbound.consumeSlot(
+      agentId, dayBucket, deps.outboundDailyLimit, nowMs, 2 * DAY_S)))
+      return tooMany("day", 86_400_000);
+    if (!(await deps.outbound.consumeSlot(
+      "FLEET", dayBucket, deps.outboundFleetDailyLimit, nowMs, 2 * DAY_S)))
+      return tooMany("fleet-day", 86_400_000);
+
+    // Subject hardening beyond the shared sanitizer: square brackets are
+    // stripped (from the SUBJECT too, not just sessionName) so no agent can
+    // forge another agent's "[agent N]" tag ahead of the real one, and "=?"
+    // is broken so an RFC 2047 encoded-word cannot smuggle the stripped
+    // bidi/zero-width class back in via the operator's decoding mail client.
+    const hardenHeader = (s: string) => s.replace(/[[\]]/g, "").replace(/=\?/g, "= ?").trim();
+    const subject = hardenHeader(sanitizeActivityText(b.subject, OUTBOUND_SUBJECT_MAX));
+    const body = sanitizeMailText(b.body).slice(0, OUTBOUND_BODY_MAX);
+    const sessionName = b.sessionName
+      ? hardenHeader(sanitizeActivityText(b.sessionName, OUTBOUND_SESSION_NAME_MAX))
+      : undefined;
+    const tag = sessionName ? `[agent ${agentId} · ${sessionName}]` : `[agent ${agentId}]`;
+    const id = ulid(nowMs);
+    const sentAt = new Date(nowMs).toISOString();
+
+    const { sesMessageId } = await deps.sendEmail({
+      from: address,
+      fromName: `Agent ${agentId}`,
+      to: contact.email,
+      subject: `${tag} ${subject}`,
+      body: `${body}\n\n--\nagent ${agentId} · ${mode}`
+        + `${sessionName ? ` · ${sessionName}` : ""} · outbound ${id}\n`
+        + "Reply to this email to reach the agent.",
+    });
+    // Post-send persistence must not turn a DELIVERED email into an error:
+    // a thrown 500 here invites a caller retry that re-sends real mail. The
+    // slot is already consumed, so the failure cannot under-count the caps.
+    let warning: string | undefined;
+    try {
+      await deps.outbound.putOutbound(agentId, {
+        id, to, toEmail: contact.email, subject,
+        bodyPreview: body.slice(0, 1000), mode, channel: "email", sesMessageId,
+        ...(sessionName ? { sessionName } : {}), sentAt,
+      });
+    } catch (error) {
+      console.error("outbound: record write failed after send", { agentId, id, error });
+      warning = "email delivered, but the outbound record write failed — reply correlation is unavailable for this send";
+    }
+    try {
+      await deps.activity.putEvent(sanitizeAttestedEvent({
+        agentId, ts: sentAt, class: "attested", type: "email_sent",
+        summary: `email sent to contact ${to}`,
+        detail: { contact: to, mode, outboundId: id },
+      }));
+    } catch (error) {
+      // The email is already sent and recorded; a ledger outage must not turn
+      // a delivered send into an error — but it must be OBSERVABLE: this is
+      // the hijack-detection audit trail, so the failure is logged loudly.
+      console.error("outbound: email_sent ledger write failed", { agentId, id, error });
+    }
+    return c.json({ id, to, mode, ...(warning ? { warning } : {}) }, 201);
   });
 
   // Claimed self-reports ONLY. The class is set server-side, unconditionally:

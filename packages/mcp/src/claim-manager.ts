@@ -8,7 +8,8 @@ import {
   type BlobResult, type CommentResult, type CommitChangesSpec, type CommitResult,
   type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
-  type Keypair, type PrResult, type PrSpec, type PrUpdateSpec,
+  type Keypair, type OutboundMode, type OutboundResult,
+  type PrResult, type PrSpec, type PrUpdateSpec,
   type RegisterResponse, type RepoInfo, type RepoRef, type SyncResult,
 } from "@agent-identity/shared";
 
@@ -22,6 +23,10 @@ export interface AgentClientLike {
   listEmails(opts: { since?: string; limit?: number; includeUnauthenticated?: boolean }):
     Promise<{ emails: EmailSummary[] }>;
   getEmail(id: string): Promise<EmailFull>;
+  sendOutbound(spec: {
+    to?: string; subject: string; body: string;
+    mode?: OutboundMode; sessionName?: string;
+  }): Promise<OutboundResult>;
   forgeRepo(service: string, ref: RepoRef): Promise<RepoInfo>;
   forgeCommit(service: string, ref: RepoRef, spec: CommitSpec): Promise<CommitResult>;
   forgePutBlob(service: string, ref: RepoRef, contentBase64: string): Promise<BlobResult>;

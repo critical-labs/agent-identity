@@ -1,7 +1,7 @@
 import type { ActivityRepo, AgentRecord, AgentsRepo, EmailsRepo, NewEmail } from "@agent-identity/api";
 import {
   matchesMailboxAllowlist, matchesSenderDomain, sanitizeAttestedEvent, sanitizeMailText,
-  senderDomain,
+  senderAddress, senderDomain,
   type AuthVerdictStatus, type EmailAuthVerdicts, type MailboxRejectReason,
 } from "@agent-identity/shared";
 import type { SESEventRecord, SESReceipt } from "aws-lambda";
@@ -19,6 +19,12 @@ export interface IngestDeps {
   /** Attested activity ledger. Optional so a self-hoster's ingest keeps
    *  working mid-upgrade before the ledger exists. */
   activity?: Pick<ActivityRepo, "putEvent">;
+  /** Outbound reverse index (operator contact channel). Optional so a
+   *  self-hoster's ingest keeps working mid-upgrade before the API ships it. */
+  outbound?: {
+    getByMessageId(sesMessageId: string):
+      Promise<{ agentId: string; outboundId: string; toEmail?: string } | undefined>;
+  };
   maxInlineBodyBytes: number;
   /** Sender domains whose mail delivers unflagged; anything else is stored
    *  with unsolicited: true and hidden from default reads. */
@@ -75,24 +81,81 @@ async function writeAttested(
   }
 }
 
+// "<ses-abc@email.amazonses.com>" → "ses-abc": the OUTMSG key is the SES
+// MessageId (the header's local part), so the domain SES appends is irrelevant.
+const messageIdToken = (s: string): string =>
+  s.trim().replace(/^</, "").replace(/>$/, "").split("@")[0];
+
+// References is attacker-writable and unbounded; each candidate token costs a
+// storage lookup, so only the first few are considered. A real reply carries
+// the outbound Message-ID in In-Reply-To (checked first) or near the END of
+// References, so the newest tokens are taken from the tail.
+const MAX_CORRELATION_TOKENS = 5;
+
+// Operator contact channel. Correlation requires ALL of:
+//  - DMARC PASS (the only SES verdict binding the From header to an
+//    authenticated domain — but it binds the SENDER's domain, so alone it
+//    proves nothing about WHO replied);
+//  - the From address equal to the contact address the outbound was SENT TO
+//    (denormalized on the OUTMSG item), via the hardened senderAddress that
+//    fails closed on multi-mailbox and lookalike From headers — this is what
+//    stops a third party holding a leaked Message-ID (it travels in References
+//    through every forward) from forging an "operator reply" out of their own
+//    DMARC-aligned domain;
+//  - the mapping belonging to the DESTINATION agent, so another agent's
+//    outbound never tags this mailbox's mail.
+// A storage failure here returns undefined: the mail then stores uncorrelated
+// under the normal rules — a lookup outage must never drop mail entirely.
+async function findReplyCorrelation(
+  deps: IngestDeps, agentId: string, parsed: ParsedEmail, authenticated: boolean,
+): Promise<string | undefined> {
+  if (!deps.outbound || !authenticated) return undefined;
+  const sender = senderAddress(parsed.from);
+  if (!sender) return undefined;
+  const tokens = [...new Set(
+    [parsed.inReplyTo, ...[...parsed.references].reverse()]
+      .filter((s): s is string => typeof s === "string")
+      .map(messageIdToken).filter(Boolean),
+  )].slice(0, MAX_CORRELATION_TOKENS);
+  try {
+    for (const token of tokens) {
+      const hit = await deps.outbound.getByMessageId(token);
+      if (hit && hit.agentId === agentId
+        && hit.toEmail !== undefined && hit.toEmail.toLowerCase() === sender) {
+        return hit.outboundId;
+      }
+    }
+  } catch (error) {
+    console.error("ingest: reply-correlation lookup failed; storing uncorrelated", { error });
+  }
+  return undefined;
+}
+
 // Existing #83-#86 numeric-agent behavior, untouched: fail-open delivery with
 // an unsolicited FLAG for non-allowlisted senders, and an attested
 // email_received event only for authenticated, allowlisted mail.
 async function deliverToAgent(
   deps: IngestDeps, agent: AgentRecord, parsed: ParsedEmail, ctx: DeliveryContext,
 ): Promise<void> {
-  const unsolicited = !deps.senderAllowlist.some((d) => matchesSenderDomain(parsed.from, d));
+  // DMARC PASS is the ONLY SES verdict that binds the authenticated identifier
+  // to the From domain; SES exposes no d= domain, so bare DKIM PASS cannot be
+  // validated against From and must not mint attested provenance (issue #114).
+  const senderAuthenticated = ctx.auth?.dmarc === "PASS";
+  const replyToOutboundId =
+    await findReplyCorrelation(deps, agent.agentId, parsed, senderAuthenticated);
+  // A correlated reply is mail the agent ASKED FOR: solicited by construction,
+  // whatever the sender domain — the operator's own mailbox is rarely on the
+  // machine allowlist (github.com, gitlab.com).
+  const unsolicited = replyToOutboundId === undefined
+    && !deps.senderAllowlist.some((d) => matchesSenderDomain(parsed.from, d));
   await storeEmail(deps, agent.agentId, parsed, {
     messageId: ctx.messageId,
     from: parsed.from, subject: parsed.subject,
     receivedAt: ctx.timestamp, links: parsed.links, rawS3Key: ctx.rawS3Key,
     ...(ctx.auth ? { auth: ctx.auth } : {}),
     ...(unsolicited ? { unsolicited: true } : {}),
+    ...(replyToOutboundId ? { replyToOutboundId } : {}),
   });
-  // DMARC PASS is the ONLY SES verdict that binds the authenticated identifier
-  // to the From domain; SES exposes no d= domain, so bare DKIM PASS cannot be
-  // validated against From and must not mint attested provenance (issue #114).
-  const senderAuthenticated = ctx.auth?.dmarc === "PASS";
   if (!unsolicited && senderAuthenticated) {
     const domain = senderDomain(parsed.from);
     if (domain) {
@@ -124,9 +187,17 @@ async function deliverToMailbox(
 ): Promise<void> {
   const allowlisted = matchesMailboxAllowlist(parsed.from, mailbox.allowlist ?? []);
   const authenticated = ctx.auth?.dmarc === "PASS";
-  if (!allowlisted || !authenticated) {
+  // Mailbox identities can SEND outbound too, so their operator's reply must
+  // have a path through this fail-closed gate. Correlation is as strong as an
+  // allowlist hit: it requires DMARC PASS and the From address equal to the
+  // exact contact the outbound was sent to — the reply loop works without the
+  // operator pre-allowlisting themselves, and nothing else gets through.
+  const replyToOutboundId =
+    await findReplyCorrelation(deps, mailbox.agentId, parsed, authenticated);
+  if ((!allowlisted && replyToOutboundId === undefined) || !authenticated) {
     await deps.quarantineRaw(ctx.messageId);
-    const reason: MailboxRejectReason = !allowlisted ? "not_allowlisted" : "auth_failed";
+    const reason: MailboxRejectReason =
+      !allowlisted && replyToOutboundId === undefined ? "not_allowlisted" : "auth_failed";
     const domain = senderDomain(parsed.from);
     await writeAttested(deps, {
       agentId: mailbox.agentId, ts: ctx.timestamp, class: "attested",
@@ -142,6 +213,7 @@ async function deliverToMailbox(
     from: parsed.from, subject: parsed.subject,
     receivedAt: ctx.timestamp, links: parsed.links, rawS3Key: ctx.rawS3Key,
     ...(ctx.auth ? { auth: ctx.auth } : {}),
+    ...(replyToOutboundId ? { replyToOutboundId } : {}),
   });
   // Delivered mailbox mail is allowlisted AND authenticated by construction,
   // so the attested provenance requirement is already met.
@@ -220,6 +292,7 @@ import {
   ActivityRepo as ActivityRepoImpl,
   AgentsRepo as AgentsRepoImpl,
   EmailsRepo as EmailsRepoImpl,
+  OutboundRepo as OutboundRepoImpl,
 } from "@agent-identity/api";
 import type { SESEvent } from "aws-lambda";
 
@@ -253,6 +326,7 @@ export function makeLambdaDeps(): IngestDeps {
     agents: new AgentsRepoImpl(ddb, table, domain),
     emails: new EmailsRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
     activity: new ActivityRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
+    outbound: new OutboundRepoImpl(ddb, table, Number(process.env.RETENTION_DAYS ?? "90")),
     maxInlineBodyBytes: 300_000,
     // Default mirrors the stack's senderAllowlist context default, so a
     // self-hoster running without the env var still gets the forge domains.

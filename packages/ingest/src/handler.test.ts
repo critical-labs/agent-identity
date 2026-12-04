@@ -391,3 +391,150 @@ describe("attested email_received events", () => {
     expect(deps.emails.putEmail).toHaveBeenCalled();
   });
 });
+
+describe("outbound reply correlation", () => {
+  const REPLY_RAW = Buffer.from([
+    "From: Op <op@gmail.example>",
+    "To: 482913@mail.example.com",
+    "Subject: Re: [agent 482913] q",
+    "Message-ID: <reply-1@mail.gmail.example>",
+    "In-Reply-To: <ses-abc@email.amazonses.com>",
+    "References: <ses-abc@email.amazonses.com>",
+    "Content-Type: text/plain",
+    "", "answer: A",
+  ].join("\r\n"));
+
+  const replyDeps = (over: Partial<IngestDeps> = {}): IngestDeps => ({
+    getRaw: vi.fn(async () => REPLY_RAW),
+    putBodyOverflow: vi.fn(async () => "bodies/482913/X.json"),
+    quarantineRaw: vi.fn(async () => {}),
+    agents: { getByLocalPart: vi.fn(async (id: string) =>
+      id === "482913" ? { agentId: "482913", status: "active" } : undefined,
+    )} as never,
+    emails: { putEmail: vi.fn(async () => "01ABC") } as never,
+    maxInlineBodyBytes: 300_000,
+    senderAllowlist: ["b.c"], // gmail.example is NOT allowlisted
+    outbound: { getByMessageId: vi.fn(async (t: string) =>
+      t === "ses-abc" ? { agentId: "482913", outboundId: "OUT1", toEmail: "op@gmail.example" } : undefined,
+    )},
+    ...over,
+  });
+  const dmarcPass = sesRecord({ dmarcVerdict: { status: "PASS" } });
+
+  it("tags a DMARC-passing reply mapped to this agent's outbound and delivers it solicited", async () => {
+    const deps = replyDeps();
+    await processRecord(dmarcPass as never, deps);
+    expect(deps.emails.putEmail).toHaveBeenCalledWith("482913", expect.objectContaining({
+      replyToOutboundId: "OUT1",
+    }));
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.unsolicited).toBeUndefined();
+  });
+
+  it("does not tag when the mapping belongs to a DIFFERENT agent", async () => {
+    const deps = replyDeps({
+      outbound: { getByMessageId: vi.fn(async () => ({ agentId: "999999", outboundId: "OUT1", toEmail: "op@gmail.example" })) },
+    });
+    await processRecord(dmarcPass as never, deps);
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+    expect(stored.unsolicited).toBe(true);
+  });
+
+  it("does not tag when the sender is not the contact the outbound was sent to (Message-ID possession is not identity)", async () => {
+    // DMARC passes for the ATTACKER's own domain; they hold a leaked
+    // Message-ID. Without the From == toEmail binding this would be an
+    // unflagged forged 'operator reply'.
+    const deps = replyDeps({
+      outbound: { getByMessageId: vi.fn(async () => ({ agentId: "482913", outboundId: "OUT1", toEmail: "operator@elsewhere.example" })) },
+    });
+    await processRecord(dmarcPass as never, deps);
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+    expect(stored.unsolicited).toBe(true);
+  });
+
+  it("does not tag off a pre-upgrade mapping that lacks toEmail (fail closed)", async () => {
+    const deps = replyDeps({
+      outbound: { getByMessageId: vi.fn(async () => ({ agentId: "482913", outboundId: "OUT1" })) },
+    });
+    await processRecord(dmarcPass as never, deps);
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+  });
+
+  it("a correlation-lookup failure stores the mail uncorrelated instead of dropping it", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const deps = replyDeps({
+      outbound: { getByMessageId: vi.fn(async () => { throw new Error("ddb down"); }) },
+    });
+    await processRecord(dmarcPass as never, deps);
+    expect(deps.emails.putEmail).toHaveBeenCalledTimes(1);
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+    expect(stored.unsolicited).toBe(true);
+    errorSpy.mockRestore();
+  });
+
+  it("caps correlation lookups: an attacker-sized References list triggers a bounded number of reads", async () => {
+    const refs = Array.from({ length: 500 }, (_, i) => `<junk-${i}@x.example>`).join(" ");
+    const raw = Buffer.from([
+      "From: Op <op@gmail.example>",
+      "To: 482913@mail.example.com",
+      "Subject: Re: q",
+      `References: ${refs}`,
+      "Content-Type: text/plain",
+      "", "hi",
+    ].join("\r\n"));
+    const getByMessageId = vi.fn(async () => undefined);
+    const deps = replyDeps({ getRaw: vi.fn(async () => raw), outbound: { getByMessageId } });
+    await processRecord(dmarcPass as never, deps);
+    expect(getByMessageId.mock.calls.length).toBeLessThanOrEqual(5);
+  });
+
+  it("delivers a correlated reply through the fail-closed mailbox gate without an allowlist hit", async () => {
+    const deps = replyDeps({
+      agents: { getByLocalPart: vi.fn(async (id: string) =>
+        id === "482913"
+          ? { agentId: "482913", status: "active", mailbox: true, allowlist: ["*@github.com"] }
+          : undefined,
+      )} as never,
+    });
+    await processRecord(dmarcPass as never, deps);
+    expect(deps.quarantineRaw).not.toHaveBeenCalled();
+    expect(deps.emails.putEmail).toHaveBeenCalledWith("482913", expect.objectContaining({
+      replyToOutboundId: "OUT1",
+    }));
+  });
+
+  it("still quarantines UNcorrelated non-allowlisted mail to a mailbox identity", async () => {
+    const deps = replyDeps({
+      agents: { getByLocalPart: vi.fn(async (id: string) =>
+        id === "482913"
+          ? { agentId: "482913", status: "active", mailbox: true, allowlist: ["*@github.com"] }
+          : undefined,
+      )} as never,
+      outbound: { getByMessageId: vi.fn(async () => undefined) },
+    });
+    await processRecord(dmarcPass as never, deps);
+    expect(deps.quarantineRaw).toHaveBeenCalled();
+    expect(deps.emails.putEmail).not.toHaveBeenCalled();
+  });
+
+  it("does not tag without DMARC PASS", async () => {
+    const deps = replyDeps();
+    await processRecord(sesRecord({ dmarcVerdict: { status: "GRAY" } }) as never, deps);
+    expect(deps.outbound!.getByMessageId).not.toHaveBeenCalled();
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+    expect(stored.unsolicited).toBe(true);
+  });
+
+  it("absent outbound dep (mid-upgrade self-hoster) changes nothing", async () => {
+    const deps = replyDeps({ outbound: undefined });
+    await processRecord(dmarcPass as never, deps);
+    const stored = (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored.replyToOutboundId).toBeUndefined();
+    expect(stored.unsolicited).toBe(true);
+  });
+});

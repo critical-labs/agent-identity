@@ -622,3 +622,75 @@ describe("forge_deliver (#118)", () => {
     expect(res).toEqual({ error: expect.stringContaining("escapes the sandbox") });
   });
 });
+
+describe("contactOperator", () => {
+  it("sends via the client and relays the result", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "notify" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    const res = await tools.contactOperator({ subject: "s", body: "b" });
+    expect(sendOutbound).toHaveBeenCalledWith({ subject: "s", body: "b" });
+    expect(res).toMatchObject({ id: "OUT1" });
+  });
+
+  it("mode ask appends non-blocking guidance naming the outbound id", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "ask" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    const res = await tools.contactOperator({ subject: "s", body: "b", mode: "ask" });
+    expect((res as { next: string }).next).toContain("OUT1");
+    expect((res as { next: string }).next.toLowerCase()).toContain("continue");
+  });
+
+  it("sessionName is passed through", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "notify" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    await tools.contactOperator({ subject: "s", body: "b", sessionName: "triage" });
+    expect(sendOutbound).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionName: "triage" }));
+  });
+
+  it("the defaultContact option applies only when `to` is absent", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "mc-alt", mode: "notify" }));
+    const tools = makeTools(
+      makeManager(makeClient({ sendOutbound })), undefined, { defaultContact: "mc-alt" });
+    await tools.contactOperator({ subject: "s", body: "b" });
+    expect(sendOutbound).toHaveBeenLastCalledWith(expect.objectContaining({ to: "mc-alt" }));
+    await tools.contactOperator({ subject: "s", body: "b", to: "operator" });
+    expect(sendOutbound).toHaveBeenLastCalledWith(expect.objectContaining({ to: "operator" }));
+  });
+
+  it("API errors come back as clean {error} results", async () => {
+    const sendOutbound = vi.fn(async () => { throw new Error("API 429: rate limited"); });
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    expect(await tools.contactOperator({ subject: "s", body: "b" })).toEqual({
+      error: "API 429: rate limited",
+    });
+  });
+});
+
+describe("waitForEmail replyTo filter", () => {
+  it("widens the lookback to 7 days for replyTo checks (late operator replies must not read as timedOut)", async () => {
+    const listEmails = vi.fn(async (opts: { since?: string }) => {
+      void opts;
+      return { emails: [] };
+    });
+    const tools = makeTools(makeManager(makeClient({ listEmails })));
+    await tools.waitForEmail({ replyTo: "OUT1", timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const replyToSince = Date.now() - Date.parse(listEmails.mock.calls[0]![0].since!);
+    expect(replyToSince).toBeGreaterThan(6.9 * 24 * 3_600_000);
+    await tools.waitForEmail({ timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const defaultSince = Date.now() - Date.parse(listEmails.mock.calls[1]![0].since!);
+    expect(defaultSince).toBeLessThan(16 * 60_000);
+  });
+
+  it("matches only the summary carrying the outbound id", async () => {
+    const listEmails = vi.fn(async () => ({ emails: [
+      { id: "e1", from: "x@y.z", subject: "other", receivedAt: "t" },
+      { id: "e2", from: "op@g.c", subject: "Re: q", receivedAt: "t", replyToOutboundId: "OUT1" },
+    ] }));
+    const tools = makeTools(makeManager(makeClient({ listEmails })));
+    const hit = await tools.waitForEmail(
+      { replyTo: "OUT1", timeoutSeconds: 1 }, { pollMs: 1, sleep: async () => {} },
+    );
+    expect(hit).toMatchObject({ id: "e2", untrusted: true });
+  });
+});
