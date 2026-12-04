@@ -124,11 +124,23 @@ export class AgentIdentityStack extends Stack {
     });
     table.grantReadWriteData(apiFn);
     bucket.grantRead(apiFn);
-    // Operator contact channel: the API sends as <agentId>@<domain>. The
-    // domain identity covers every local part; scope the grant to it alone.
+    // Operator contact channel: the API sends as <agentId>@<domain>. SES
+    // authorizes SendEmail against the identity that COVERS the From domain:
+    // the exact domain when it is verified itself, or a verified PARENT via
+    // SES subdomain coverage — a deployment at agents.example.com whose
+    // operator verified only example.com sends against identity/example.com,
+    // and a grant naming just the subdomain is an AccessDenied in production
+    // (hit on first deploy). Grant every suffix domain of the mail domain:
+    // whichever one the operator verified is covered, and the others name no
+    // identity at all, so the extra ARNs grant nothing.
+    const mailLabels = props.domain.split(".");
+    const sesIdentityDomains = mailLabels
+      .map((_, i) => mailLabels.slice(i).join("."))
+      .filter((d) => d.includes("."));
     apiFn.addToRolePolicy(new PolicyStatement({
       actions: ["ses:SendEmail"],
-      resources: [`arn:aws:ses:${this.region}:${this.account}:identity/${props.domain}`],
+      resources: sesIdentityDomains.map(
+        (d) => `arn:aws:ses:${this.region}:${this.account}:identity/${d}`),
     }));
 
     const httpApi = new HttpApi(this, "HttpApi", {
