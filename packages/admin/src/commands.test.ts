@@ -1,4 +1,4 @@
-import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { fingerprint } from "@agent-identity/shared";
 import { mockClient } from "aws-sdk-client-mock";
 import { createHash } from "node:crypto";
@@ -197,7 +197,7 @@ describe("contacts", () => {
     await setContact(ddb as never, "tbl", "operator", "op@example.com");
     const item = ddb.commandCalls(PutCommand)[0].args[0].input.Item!;
     expect(item).toMatchObject({
-      PK: "CONTACT#operator", SK: "CONTACT", slug: "operator", email: "op@example.com",
+      PK: "CONTACT", SK: "CONTACT#operator", slug: "operator", email: "op@example.com",
     });
     await expect(setContact(ddb as never, "tbl", "Bad Slug", "op@example.com"))
       .rejects.toThrow(/slug/);
@@ -205,8 +205,8 @@ describe("contacts", () => {
   });
 
   it("listContacts and removeContact round-trip", async () => {
-    ddb.on(ScanCommand).resolves({
-      Items: [{ PK: "CONTACT#operator", SK: "CONTACT", slug: "operator", email: "op@example.com", createdAt: "t" }],
+    ddb.on(QueryCommand).resolves({
+      Items: [{ PK: "CONTACT", SK: "CONTACT#operator", slug: "operator", email: "op@example.com", createdAt: "t" }],
     });
     expect(await listContacts(ddb as never, "tbl")).toEqual([
       { slug: "operator", email: "op@example.com", createdAt: "t" },
@@ -214,7 +214,7 @@ describe("contacts", () => {
     ddb.on(DeleteCommand).resolves({});
     await removeContact(ddb as never, "tbl", "operator");
     expect(ddb.commandCalls(DeleteCommand)[0].args[0].input.Key).toEqual({
-      PK: "CONTACT#operator", SK: "CONTACT",
+      PK: "CONTACT", SK: "CONTACT#operator",
     });
   });
 });

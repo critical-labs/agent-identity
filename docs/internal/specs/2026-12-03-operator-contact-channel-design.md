@@ -53,25 +53,44 @@ Slugs are lowercase `[a-z0-9-]{1,32}`. Managed only via admin routes
 
 ```
 PK: MAILBOX#<agentId>   SK: OUTBOUND#<ulid>
-{ to: <slug>, subject, body, mode: "notify"|"ask", channel: "email",
-  sesMessageId, sentAt, expiresAt }
+{ to: <slug>, toEmail, subject, bodyPreview (first 1000 chars),
+  mode: "notify"|"ask", channel: "email", sesMessageId, sentAt, expiresAt }
 ```
 
-Lives under the sender's mailbox PK so one query serves both the rate
-limit and "what have I asked". `expiresAt` follows the existing
+Lives under the sender's mailbox PK. The mailbox email listing's
+`since` query is explicitly upper-bounded to the `EMAIL#` prefix
+(`SK BETWEEN EMAIL#<t> AND EMAIL$`) so these records can never surface
+through `/emails` reads (red-team finding: an unbounded `>=` returned
+them to every `wait_for_email` poll). Only a 1000-char `bodyPreview` is
+stored — audit context, never re-sent. `expiresAt` follows the existing
 `RETENTION_DAYS` TTL convention.
 
 ### Message-ID mapping
 
 ```
-PK: OUTMSG#<sesMessageId>   SK: REF
-{ agentId, outboundId, expiresAt }
+PK: OUTMSG#<sesMessageId>   SK: OUTMSG
+{ agentId, outboundId, toEmail, expiresAt }
 ```
 
 SES v2 assigns its own `Message-ID` on simple sends, so the design does
 not rely on custom header preservation: the send response's message id
-is written here, and ingest resolves replies against it. Same TTL as the
-outbound record.
+is written here, and ingest resolves replies against it. `toEmail` is
+the contact's address at send time, denormalized so correlation can bind
+the reply's sender without a registry read. Same TTL as the outbound
+record.
+
+### Rate-limit counters
+
+```
+PK: OUTCOUNT#<agentId|FLEET>   SK: WINDOW#<h|d><bucket>
+{ n, expiresAt }
+```
+
+Atomic conditional ADD (`attribute_not_exists(n) OR n < :limit`) in
+fixed hour/day buckets: exactly `limit` slots exist per window whatever
+the request parallelism (red-team finding: a read-then-send count races
+past the cap). A fleet-wide daily counter bounds the TOTAL across
+identities, since per-identity caps multiply by minted identities.
 
 ## API (packages/api)
 
@@ -91,10 +110,13 @@ square brackets stripped so it cannot spoof the subject tag).
 - `channel` defaults to `"email"`; any other value fails 400 in v1. The
   field exists so later channels are new server-side senders, not a new
   API shape.
-- Rate limit per identity, enforced by querying the sender's
-  `OUTBOUND#` items: max **10/hour and 50/day** (deploy-time env
-  overrides `OUTBOUND_HOURLY_LIMIT` / `OUTBOUND_DAILY_LIMIT`). Exceeding
-  either fails 429 with the window reset time.
+- Rate limits enforced by atomic window counters (above): per identity
+  **10/hour and 50/day**, plus **200/day fleet-wide** (env overrides
+  `OUTBOUND_HOURLY_LIMIT` / `OUTBOUND_DAILY_LIMIT` /
+  `OUTBOUND_FLEET_DAILY_LIMIT`; malformed values fall back to the
+  defaults — never NaN, which would fail open). Exceeding any fails 429
+  with `retryAfterSeconds` and a `Retry-After` header naming the
+  bucket's reset.
 - Sends via SES v2 `SendEmail` (simple content):
   - From: `Agent <agentId> <<agentId>@<MAIL_DOMAIN>>`
   - To: the contact's registered address
@@ -118,11 +140,27 @@ Matching `mailctl contacts set|list|rm` subcommands in packages/admin.
 ## Reply correlation (packages/ingest)
 
 Unchanged pipeline, one addition: after resolving the destination
-mailbox, if the inbound mail carries `In-Reply-To` (or any `References`)
-matching an `OUTMSG#` item **whose `agentId` equals the destination
-mailbox**, the stored email gains `replyToOutboundId`. The agentId check
-stops one agent's mailbox from claiming correlation to another agent's
-question. No match → stored exactly as today.
+mailbox, the stored email gains `replyToOutboundId` (and delivers
+unflagged) only when ALL of these hold:
+
+- the mail carries `In-Reply-To`/`References` matching an `OUTMSG#` item
+  (only the first 5 candidate tokens are looked up — `References` is
+  attacker-writable and unbounded, and each token costs a read);
+- DMARC passed **and** the hardened `senderAddress(from)` equals the
+  mapping's `toEmail` — Message-ID possession is NOT identity (red-team
+  finding: Message-IDs travel in `References` through every forward, and
+  DMARC alone binds only the sender's own domain, so without this check
+  any third party holding a leaked id could forge an unflagged
+  "operator reply");
+- the mapping's `agentId` equals the destination mailbox, so one agent's
+  outbound never tags another's mail.
+
+A correlation-lookup storage failure stores the mail uncorrelated under
+the normal rules — it never drops mail. Named operator mailboxes get the
+same correlation as a path through their fail-closed gate (sender ==
+contact + DMARC PASS is as strong as an allowlist hit), so a mailbox
+identity's operator reply is delivered rather than quarantined. No
+match → stored exactly as today.
 
 ## MCP tool surface (packages/mcp)
 
@@ -135,7 +173,9 @@ question. No match → stored exactly as today.
   `replyToOutboundId` when present.
 - **`wait_for_email`**: new optional `replyTo: <outboundId>` filter;
   retains its existing clean-timeout behavior, so a short-timeout call
-  is the non-blocking "any answer yet?" check.
+  is the non-blocking "any answer yet?" check. With `replyTo` set the
+  lookback widens from 15 minutes to 7 days — the session checks back at
+  natural pauses, which can be hours after the operator replied.
 
 ## Infra (infra/)
 

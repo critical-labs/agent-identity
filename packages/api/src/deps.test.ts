@@ -17,15 +17,27 @@ describe("buildDeps", () => {
     expect(d.sendEmail).toBe(sendEmail);
     expect(d.outboundHourlyLimit).toBe(10);
     expect(d.outboundDailyLimit).toBe(50);
+    expect(d.outboundFleetDailyLimit).toBe(200);
   });
 
   it("parses outbound limit overrides", () => {
     const d = buildDeps({
-      env: { ...base, OUTBOUND_HOURLY_LIMIT: "3", OUTBOUND_DAILY_LIMIT: "7" },
+      env: { ...base, OUTBOUND_HOURLY_LIMIT: "3", OUTBOUND_DAILY_LIMIT: "7", OUTBOUND_FLEET_DAILY_LIMIT: "11" },
       ddb, readBody, sendEmail,
     });
     expect(d.outboundHourlyLimit).toBe(3);
     expect(d.outboundDailyLimit).toBe(7);
+    expect(d.outboundFleetDailyLimit).toBe(11);
+  });
+
+  it("malformed outbound limits fall back to the defaults — never NaN (which would fail open)", () => {
+    const d = buildDeps({
+      env: { ...base, OUTBOUND_HOURLY_LIMIT: "unlimited", OUTBOUND_DAILY_LIMIT: "-5", OUTBOUND_FLEET_DAILY_LIMIT: "" },
+      ddb, readBody, sendEmail,
+    });
+    expect(d.outboundHourlyLimit).toBe(10);
+    expect(d.outboundDailyLimit).toBe(50);
+    expect(d.outboundFleetDailyLimit).toBe(200);
   });
 
   it("turns the fleet key off only for exactly 'false'", () => {

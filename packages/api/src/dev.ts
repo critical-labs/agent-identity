@@ -24,9 +24,13 @@ const deps = buildDeps({
   readBody: async () => ({ text: "[stored in S3 — not available in the local dev server]", links: [] }),
   // No SES locally: log and mint a fake id so the full round-trip (send →
   // OUTMSG mapping → simulated reply) is testable against the dev server.
-  sendEmail: async ({ to, subject }) => {
-    console.log(`[dev] outbound email (suppressed) → ${to}: ${subject}`);
-    return { sesMessageId: `dev-${Date.now()}` };
+  // The id carries randomness — millisecond resolution alone collides under
+  // concurrent sends and would cross-wire OUTMSG correlation in a shared dev
+  // table. The recipient ADDRESS is deliberately not logged (no-address-echo
+  // invariant); the subject already names the sending agent.
+  sendEmail: async ({ subject }) => {
+    console.log(`[dev] outbound email (suppressed): ${subject}`);
+    return { sesMessageId: `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` };
   },
 });
 

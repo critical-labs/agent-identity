@@ -1,13 +1,18 @@
-import { encodeTime, type OutboundMode } from "@agent-identity/shared";
+import { type OutboundMode } from "@agent-identity/shared";
 import {
-  DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand,
+  DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 
 export interface NewOutbound {
   id: string;             // ULID minted by the route (time-ordered SK)
   to: string;             // contact slug — never an address
+  /** The contact's address AT SEND TIME, denormalized onto the OUTMSG item so
+   *  ingest can bind reply correlation to the sender without a registry read
+   *  (and so a later contact edit cannot retroactively re-bind old sends). It
+   *  lives only in storage paths agents cannot read. */
+  toEmail: string;
   subject: string;        // sanitized, post-cap
-  body: string;           // sanitized, post-cap
+  bodyPreview: string;    // first 1000 chars — audit context, never re-sent
   mode: OutboundMode;
   channel: "email";
   sesMessageId: string;   // SES v2 SendEmail MessageId (header local part)
@@ -15,12 +20,11 @@ export interface NewOutbound {
   sentAt: string;         // ISO
 }
 
-/** Outbound sends live under the SENDER's mailbox partition (one query serves
- *  the rate limit and "what did I ask"); the OUTMSG item is the reverse index
- *  ingest resolves In-Reply-To tokens against. The mapping is written second:
- *  if it fails the email is still sent and recorded — only correlation is
- *  lost, mirroring the repo-wide "ledger outage never changes delivery"
- *  stance. */
+/** Outbound sends live under the SENDER's mailbox partition; the OUTMSG item
+ *  is the reverse index ingest resolves In-Reply-To tokens against. The
+ *  mapping is written second: if it fails the email is still sent and
+ *  recorded — only correlation is lost, mirroring the repo-wide "ledger
+ *  outage never changes delivery" stance. */
 export class OutboundRepo {
   constructor(
     private readonly ddb: DynamoDBDocumentClient,
@@ -40,34 +44,49 @@ export class OutboundRepo {
       TableName: this.table,
       Item: {
         PK: `OUTMSG#${rec.sesMessageId}`, SK: "OUTMSG",
-        agentId, outboundId: id, expiresAt,
+        agentId, outboundId: id, toEmail: rec.toEmail, expiresAt,
       },
     }));
   }
 
   async getByMessageId(sesMessageId: string):
-    Promise<{ agentId: string; outboundId: string } | undefined> {
+    Promise<{ agentId: string; outboundId: string; toEmail?: string } | undefined> {
     const { Item } = await this.ddb.send(new GetCommand({
       TableName: this.table, Key: { PK: `OUTMSG#${sesMessageId}`, SK: "OUTMSG" },
     }));
     if (!Item) return undefined;
-    return { agentId: Item.agentId as string, outboundId: Item.outboundId as string };
+    return {
+      agentId: Item.agentId as string,
+      outboundId: Item.outboundId as string,
+      toEmail: Item.toEmail as string | undefined,
+    };
   }
 
-  /** COUNT of sends at or after sinceMs. ULID SKs are time-ordered; the upper
-   *  bound "OUTBOUND$" ('$' sorts right after '#') keeps the range inside the
-   *  OUTBOUND# prefix without begins_with (which cannot combine with >=). */
-  async countSince(agentId: string, sinceMs: number): Promise<number> {
-    const res = await this.ddb.send(new QueryCommand({
-      TableName: this.table,
-      KeyConditionExpression: "PK = :pk AND SK BETWEEN :from AND :to",
-      ExpressionAttributeValues: {
-        ":pk": `MAILBOX#${agentId}`,
-        ":from": `OUTBOUND#${encodeTime(sinceMs)}`,
-        ":to": "OUTBOUND$",
-      },
-      Select: "COUNT",
-    }));
-    return res.Count ?? 0;
+  /** Atomically consume one send slot in a fixed window bucket. True = the
+   *  slot was taken (count was under `limit` before this call); false = the
+   *  window is full. ADD + a pre-update ConditionExpression make this safe
+   *  under arbitrary concurrency — the check-then-act race a read-and-count
+   *  design has is impossible here, and cost is one WCU per send instead of
+   *  a query over every prior send. The counter item carries its own TTL. */
+  async consumeSlot(
+    key: string, bucket: string, limit: number, nowMs: number, ttlSeconds: number,
+  ): Promise<boolean> {
+    try {
+      await this.ddb.send(new UpdateCommand({
+        TableName: this.table,
+        Key: { PK: `OUTCOUNT#${key}`, SK: `WINDOW#${bucket}` },
+        UpdateExpression: "ADD #n :one SET expiresAt = if_not_exists(expiresAt, :exp)",
+        ConditionExpression: "attribute_not_exists(#n) OR #n < :limit",
+        ExpressionAttributeNames: { "#n": "n" },
+        ExpressionAttributeValues: {
+          ":one": 1, ":limit": limit,
+          ":exp": Math.floor(nowMs / 1000) + ttlSeconds,
+        },
+      }));
+      return true;
+    } catch (err) {
+      if ((err as { name?: string }).name === "ConditionalCheckFailedException") return false;
+      throw err;
+    }
   }
 }

@@ -1,5 +1,5 @@
 import {
-  DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand,
+  DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand,
 } from "@aws-sdk/lib-dynamodb";
 
 export interface ContactRecord {
@@ -8,10 +8,13 @@ export interface ContactRecord {
   createdAt: string;
 }
 
-/** Operator contact registry (CONTACT#<slug>). Written ONLY through
- *  admin-key-gated paths (admin routes, mailctl); agents address slugs and
- *  never see or supply the underlying email address — which is what keeps
- *  POST /outbound from being an exfiltration or spam path. */
+/** Operator contact registry. All contacts share ONE partition (PK "CONTACT",
+ *  SK CONTACT#<slug>) so the listing is a paginated Query over just the
+ *  registry — never a full-table Scan whose page limit would silently drop
+ *  contacts once the table outgrows 1MB. Written ONLY through admin-key-gated
+ *  paths (admin routes, mailctl); agents address slugs and never see or
+ *  supply the underlying email address — which is what keeps POST /outbound
+ *  from being an exfiltration or spam path. */
 export class ContactsRepo {
   constructor(
     private readonly ddb: DynamoDBDocumentClient,
@@ -22,7 +25,7 @@ export class ContactsRepo {
     await this.ddb.send(new PutCommand({
       TableName: this.table,
       Item: {
-        PK: `CONTACT#${slug}`, SK: "CONTACT",
+        PK: "CONTACT", SK: `CONTACT#${slug}`,
         slug, email, createdAt: new Date().toISOString(),
       },
     }));
@@ -30,7 +33,7 @@ export class ContactsRepo {
 
   async get(slug: string): Promise<ContactRecord | undefined> {
     const { Item } = await this.ddb.send(new GetCommand({
-      TableName: this.table, Key: { PK: `CONTACT#${slug}`, SK: "CONTACT" },
+      TableName: this.table, Key: { PK: "CONTACT", SK: `CONTACT#${slug}` },
     }));
     if (!Item) return undefined;
     return {
@@ -41,21 +44,28 @@ export class ContactsRepo {
   }
 
   async list(): Promise<ContactRecord[]> {
-    const res = await this.ddb.send(new ScanCommand({
-      TableName: this.table,
-      FilterExpression: "SK = :sk",
-      ExpressionAttributeValues: { ":sk": "CONTACT" },
-    }));
-    return (res.Items ?? []).map((i) => ({
-      slug: i.slug as string,
-      email: i.email as string,
-      createdAt: i.createdAt as string,
-    }));
+    const out: ContactRecord[] = [];
+    let cursor: Record<string, unknown> | undefined;
+    do {
+      const res = await this.ddb.send(new QueryCommand({
+        TableName: this.table,
+        KeyConditionExpression: "PK = :pk",
+        ExpressionAttributeValues: { ":pk": "CONTACT" },
+        ExclusiveStartKey: cursor,
+      }));
+      out.push(...(res.Items ?? []).map((i) => ({
+        slug: i.slug as string,
+        email: i.email as string,
+        createdAt: i.createdAt as string,
+      })));
+      cursor = res.LastEvaluatedKey;
+    } while (cursor);
+    return out;
   }
 
   async remove(slug: string): Promise<void> {
     await this.ddb.send(new DeleteCommand({
-      TableName: this.table, Key: { PK: `CONTACT#${slug}`, SK: "CONTACT" },
+      TableName: this.table, Key: { PK: "CONTACT", SK: `CONTACT#${slug}` },
     }));
   }
 }

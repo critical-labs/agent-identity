@@ -10,6 +10,13 @@ import { OutboundRepo } from "./db/outbound.js";
 
 type Env = Record<string, string | undefined>;
 
+// Fail CLOSED on malformed limit env: "unlimited" must never be a typo away.
+const limitEnv = (value: string | undefined, dflt: number): number => {
+  if (value === undefined || value.trim() === "") return dflt;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
+};
+
 const required = (env: Env, key: string): string => {
   const value = env[key];
   if (!value) throw new Error(`${key} is required`);
@@ -37,10 +44,14 @@ export function buildDeps({ env, ddb, readBody, sendEmail }: {
     contacts: new ContactsRepo(ddb, table),
     outbound: new OutboundRepo(ddb, table, retentionDays),
     sendEmail,
-    // Per-identity outbound email caps. Operator-tunable; the defaults bound
-    // a runaway or hijacked session's blast radius at the operator's inbox.
-    outboundHourlyLimit: Number(env.OUTBOUND_HOURLY_LIMIT ?? "10"),
-    outboundDailyLimit: Number(env.OUTBOUND_DAILY_LIMIT ?? "50"),
+    // Outbound email caps. Operator-tunable; the defaults bound a runaway or
+    // hijacked session's blast radius at the operator's inbox, and the fleet
+    // cap bounds the TOTAL across identities. A malformed value falls back to
+    // the default — NaN comparisons would otherwise fail OPEN and silently
+    // disable the limit.
+    outboundHourlyLimit: limitEnv(env.OUTBOUND_HOURLY_LIMIT, 10),
+    outboundDailyLimit: limitEnv(env.OUTBOUND_DAILY_LIMIT, 50),
+    outboundFleetDailyLimit: limitEnv(env.OUTBOUND_FLEET_DAILY_LIMIT, 200),
     readBody,
     fleetKeyRequired: env.FLEET_KEY_REQUIRED !== "false",
     // The fleet mail routes redact ANY address at this domain: the viewer

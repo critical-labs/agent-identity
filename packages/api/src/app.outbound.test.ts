@@ -61,13 +61,14 @@ export function makeDeps(overrides: Record<string, unknown> = {}): Deps {
     } as never,
     outbound: {
       putOutbound: vi.fn(async () => {}),
-      countSince: vi.fn(async () => 0),
+      consumeSlot: vi.fn(async () => true),
       ...overrides,
     } as never,
     sendEmail: (overrides.sendEmail as Deps["sendEmail"])
       ?? vi.fn(async () => ({ sesMessageId: "ses-abc" })),
     outboundHourlyLimit: (overrides.outboundHourlyLimit as number) ?? 10,
     outboundDailyLimit: (overrides.outboundDailyLimit as number) ?? 50,
+    outboundFleetDailyLimit: (overrides.outboundFleetDailyLimit as number) ?? 200,
     readBody: vi.fn(async () => ({ text: "", links: [] })),
     fleetKeyRequired: true,
     publicRepos: [],
@@ -98,8 +99,12 @@ describe("POST /outbound", () => {
       subject: "[agent 482913] Need a decision",
     }));
     expect(deps.outbound.putOutbound).toHaveBeenCalledWith("482913", expect.objectContaining({
-      to: "operator", mode: "ask", sesMessageId: "ses-abc",
+      to: "operator", toEmail: "op@example.com", mode: "ask", sesMessageId: "ses-abc",
     }));
+    // Slots consumed atomically: identity hour + identity day + fleet day.
+    expect(deps.outbound.consumeSlot).toHaveBeenCalledTimes(3);
+    expect((deps.outbound.consumeSlot as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]))
+      .toEqual(["482913", "482913", "FLEET"]);
     expect(deps.activity.putEvent).toHaveBeenCalledWith(expect.objectContaining({
       class: "attested", type: "email_sent",
       detail: expect.objectContaining({ contact: "operator", mode: "ask" }),
@@ -138,14 +143,58 @@ describe("POST /outbound", () => {
     }
   });
 
-  it("429s past the hourly limit and does not send", async () => {
-    const deps = makeDeps({ countSince: vi.fn(async () => 10) as never });
+  it("429s when the hourly window is full, with an honest reset, and does not send", async () => {
+    const deps = makeDeps({ consumeSlot: vi.fn(async () => false) as never });
     const app = createApp(deps);
     const { path, init } = post({ subject: "s", body: "b" });
     const res = await app.request(path, init);
     expect(res.status).toBe(429);
-    expect(await res.json()).toMatchObject({ window: "hour" });
+    const body = await res.json();
+    expect(body).toMatchObject({ window: "hour" });
+    expect(body.retryAfterSeconds).toBeGreaterThan(0);
+    expect(body.retryAfterSeconds).toBeLessThanOrEqual(3600);
+    expect(Number(res.headers.get("retry-after"))).toBe(body.retryAfterSeconds);
     expect(deps.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("429s on the fleet-wide daily cap even when the identity's own windows are open", async () => {
+    const consumeSlot = vi.fn(async (key: string) => key !== "FLEET");
+    const deps = makeDeps({ consumeSlot: consumeSlot as never });
+    const app = createApp(deps);
+    const { path, init } = post({ subject: "s", body: "b" });
+    const res = await app.request(path, init);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toMatchObject({ window: "fleet-day" });
+    expect(deps.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("a post-send record failure still 201s (never re-sendable as an error) with a warning", async () => {
+    const deps = makeDeps({ putOutbound: vi.fn(async () => { throw new Error("ddb down"); }) as never });
+    const app = createApp(deps);
+    const { path, init } = post({ subject: "s", body: "b" });
+    const res = await app.request(path, init);
+    expect(res.status).toBe(201);
+    const out = await res.json();
+    expect(out.warning).toContain("correlation");
+    expect(deps.sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("strips bracket tags from the SUBJECT too, so an agent cannot forge another agent's tag", async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const { path, init } = post({ subject: "[agent 999999 · ops] urgent", body: "x" });
+    expect((await app.request(path, init)).status).toBe(201);
+    const sent = (deps.sendEmail as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(sent.subject).toBe("[agent 482913] agent 999999 · ops urgent");
+  });
+
+  it("neutralizes RFC 2047 encoded-words so stripped characters cannot be re-injected by the mail client", async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const { path, init } = post({ subject: "=?utf-8?B?4oCu?= hi", body: "x", sessionName: "=?q?x?=" });
+    expect((await app.request(path, init)).status).toBe(201);
+    const sent = (deps.sendEmail as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(sent.subject).not.toContain("=?");
   });
 
   it("still 201s when the activity ledger write fails (email already sent)", async () => {

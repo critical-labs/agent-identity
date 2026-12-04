@@ -77,14 +77,23 @@ addressed to contact slugs the operator registers — never raw addresses:
     AGENT_IDENTITY_TABLE=<table> mailctl contacts rm operator
 
 (or via the admin API: `PUT/GET/DELETE /admin/contacts/:slug` with
-`x-admin-key`). Sends go From the agent's own address, are capped per
-identity (`OUTBOUND_HOURLY_LIMIT`, default 10; `OUTBOUND_DAILY_LIMIT`,
-default 50 — CDK context `outboundHourlyLimit` / `outboundDailyLimit`), and
-are logged to the activity ledger as attested `email_sent` events. A plain
-reply routes back to the agent's mailbox; when its `In-Reply-To` matches the
-outbound message and DMARC passes, the stored email carries
-`replyToOutboundId` and is delivered unflagged even though the sender is not
-on the machine allowlist (the agent asked for it).
+`x-admin-key`). Sends go From the agent's own address and are capped by
+atomic window counters: per identity (`OUTBOUND_HOURLY_LIMIT`, default 10;
+`OUTBOUND_DAILY_LIMIT`, default 50) and fleet-wide
+(`OUTBOUND_FLEET_DAILY_LIMIT`, default 200 — CDK context
+`outboundHourlyLimit` / `outboundDailyLimit` / `outboundFleetDailyLimit`),
+and are logged to the activity ledger as attested `email_sent` events. A
+plain reply routes back to the agent's mailbox; when its `In-Reply-To`
+matches the outbound message, DMARC passes, AND the sender address equals
+the contact the outbound was sent to, the stored email carries
+`replyToOutboundId` and is delivered unflagged even though the sender is
+not on the machine allowlist (the agent asked for it). Replies to a named
+operator mailbox's own sends pass its fail-closed gate the same way.
+
+Deploy note: the API writes the `OUTMSG#` index and ingest reads it, so
+both Lambdas ship in one stack update; during the seconds of deploy skew a
+reply to an in-flight send may store uncorrelated (visible in
+`list_emails`, just untagged).
 
 ### Outbound deliverability (one-time, per deployment)
 

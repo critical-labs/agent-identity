@@ -175,7 +175,13 @@ export function makeTools(
       const deadline = Date.now() + args.timeoutSeconds * 1000;
       // 15-minute lookback: the email often arrives before polling starts,
       // e.g. while a human finishes a signup form the agent asked them to fill.
-      const since = new Date(Date.now() - 900_000).toISOString();
+      // A replyTo check is different: contact_operator tells the session to
+      // check back at natural pauses, which can be HOURS after the operator
+      // replied — a 15-minute window would report those replies as timedOut.
+      // Seven days covers any realistic pause; the replyTo filter keeps the
+      // wider window precise.
+      const lookbackMs = args.replyTo ? 7 * 24 * 3_600_000 : 900_000;
+      const since = new Date(Date.now() - lookbackMs).toISOString();
       const matches = (e: EmailSummary) =>
         (!args.replyTo || e.replyToOutboundId === args.replyTo) &&
         (!args.fromContains || e.from.toLowerCase().includes(args.fromContains.toLowerCase())) &&

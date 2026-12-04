@@ -254,6 +254,7 @@ describe("outbound email (operator contact channel)", () => {
         Variables: Match.objectLike({
           OUTBOUND_HOURLY_LIMIT: "10",
           OUTBOUND_DAILY_LIMIT: "50",
+          OUTBOUND_FLEET_DAILY_LIMIT: "200",
         }),
       }),
     });

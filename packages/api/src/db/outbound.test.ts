@@ -1,5 +1,5 @@
 import {
-  DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand,
+  DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -11,13 +11,13 @@ const repo = new OutboundRepo(ddb as never, "tbl", 90);
 beforeEach(() => ddb.reset());
 
 const rec: NewOutbound = {
-  id: "01JEXAMPLEULID0000000000ZZ", to: "operator", subject: "s", body: "b",
-  mode: "notify", channel: "email", sesMessageId: "ses-123",
-  sentAt: "2026-12-03T10:00:00.000Z",
+  id: "01JEXAMPLEULID0000000000ZZ", to: "operator", toEmail: "op@example.com",
+  subject: "s", bodyPreview: "b", mode: "notify", channel: "email",
+  sesMessageId: "ses-123", sentAt: "2026-12-03T10:00:00.000Z",
 };
 
 describe("OutboundRepo", () => {
-  it("putOutbound writes the OUTBOUND record and the OUTMSG mapping, both with TTL", async () => {
+  it("putOutbound writes the OUTBOUND record and the OUTMSG mapping (with toEmail), both with TTL", async () => {
     ddb.on(PutCommand).resolves({});
     await repo.putOutbound("482913", rec);
     const calls = ddb.commandCalls(PutCommand);
@@ -25,22 +25,25 @@ describe("OutboundRepo", () => {
     const outbound = calls[0].args[0].input.Item!;
     expect(outbound).toMatchObject({
       PK: "MAILBOX#482913", SK: `OUTBOUND#${rec.id}`, to: "operator",
-      subject: "s", body: "b", mode: "notify", channel: "email",
-      sesMessageId: "ses-123", sentAt: rec.sentAt,
+      toEmail: "op@example.com", subject: "s", bodyPreview: "b", mode: "notify",
+      channel: "email", sesMessageId: "ses-123", sentAt: rec.sentAt,
     });
     const ttlDelta = (outbound.expiresAt as number) - Date.parse(rec.sentAt) / 1000;
     expect(ttlDelta).toBe(90 * 24 * 3600);
     const mapping = calls[1].args[0].input.Item!;
     expect(mapping).toMatchObject({
-      PK: "OUTMSG#ses-123", SK: "OUTMSG", agentId: "482913", outboundId: rec.id,
+      PK: "OUTMSG#ses-123", SK: "OUTMSG", agentId: "482913",
+      outboundId: rec.id, toEmail: "op@example.com",
     });
     expect(mapping.expiresAt).toBe(outbound.expiresAt);
   });
 
-  it("getByMessageId resolves the mapping or undefined", async () => {
-    ddb.on(GetCommand).resolves({ Item: { agentId: "482913", outboundId: rec.id } });
+  it("getByMessageId resolves the mapping (carrying toEmail) or undefined", async () => {
+    ddb.on(GetCommand).resolves({
+      Item: { agentId: "482913", outboundId: rec.id, toEmail: "op@example.com" },
+    });
     expect(await repo.getByMessageId("ses-123")).toEqual({
-      agentId: "482913", outboundId: rec.id,
+      agentId: "482913", outboundId: rec.id, toEmail: "op@example.com",
     });
     expect(ddb.commandCalls(GetCommand)[0].args[0].input.Key).toEqual({
       PK: "OUTMSG#ses-123", SK: "OUTMSG",
@@ -49,20 +52,28 @@ describe("OutboundRepo", () => {
     expect(await repo.getByMessageId("nope")).toBeUndefined();
   });
 
-  it("countSince issues a COUNT query bounded to the OUTBOUND# prefix", async () => {
-    ddb.on(QueryCommand).resolves({ Count: 7 });
-    const n = await repo.countSince("482913", Date.parse("2026-12-03T09:00:00Z"));
-    expect(n).toBe(7);
-    const input = ddb.commandCalls(QueryCommand)[0].args[0].input;
-    expect(input.Select).toBe("COUNT");
-    expect(input.KeyConditionExpression).toContain("BETWEEN");
-    expect(input.ExpressionAttributeValues![":pk"]).toBe("MAILBOX#482913");
-    expect(input.ExpressionAttributeValues![":from"]).toMatch(/^OUTBOUND#/);
-    expect(input.ExpressionAttributeValues![":to"]).toBe("OUTBOUND$");
-  });
+  describe("consumeSlot", () => {
+    it("takes a slot via conditional ADD under the limit", async () => {
+      ddb.on(UpdateCommand).resolves({});
+      expect(await repo.consumeSlot("482913", "h100", 10, 360_000_000_000, 7200)).toBe(true);
+      const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.Key).toEqual({ PK: "OUTCOUNT#482913", SK: "WINDOW#h100" });
+      expect(input.ConditionExpression).toBe("attribute_not_exists(#n) OR #n < :limit");
+      expect(input.UpdateExpression).toContain("ADD #n :one");
+      expect(input.ExpressionAttributeValues).toMatchObject({ ":one": 1, ":limit": 10 });
+      expect(input.ExpressionAttributeValues![":exp"]).toBe(360_000_000 + 7200);
+    });
 
-  it("countSince returns 0 when the query reports no Count", async () => {
-    ddb.on(QueryCommand).resolves({});
-    expect(await repo.countSince("482913", 0)).toBe(0);
+    it("returns false when the window is full (ConditionalCheckFailedException)", async () => {
+      const err = new Error("full");
+      (err as Error & { name: string }).name = "ConditionalCheckFailedException";
+      ddb.on(UpdateCommand).rejects(err);
+      expect(await repo.consumeSlot("482913", "h100", 10, 0, 7200)).toBe(false);
+    });
+
+    it("rethrows storage failures that are not the condition", async () => {
+      ddb.on(UpdateCommand).rejects(new Error("ddb down"));
+      await expect(repo.consumeSlot("482913", "h100", 10, 0, 7200)).rejects.toThrow("ddb down");
+    });
   });
 });

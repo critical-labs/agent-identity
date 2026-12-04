@@ -41,6 +41,17 @@ describe("EmailsRepo", () => {
     expect(q.KeyConditionExpression).toContain(":sk");
   });
 
+  it("listEmails with since stays inside the EMAIL# prefix (OUTBOUND# rows in the same partition are excluded)", async () => {
+    ddb.on(QueryCommand).resolves({ Items: [] });
+    await repo.listEmails("482913", { since: "2026-07-04T00:00:00Z" });
+    const q = ddb.commandCalls(QueryCommand)[0].args[0].input;
+    // 'OUTBOUND#...' sorts above 'EMAIL$', so the upper bound excludes the
+    // operator-contact-channel outbound records sharing MAILBOX#<agentId>.
+    expect(q.KeyConditionExpression).toBe("PK = :pk AND SK BETWEEN :sk AND :end");
+    expect(q.ExpressionAttributeValues![":end"]).toBe("EMAIL$");
+    expect("OUTBOUND#01ABC" > "EMAIL$").toBe(true);
+  });
+
   it("listEmails rejects a malformed cursor with InvalidCursorError", async () => {
     ddb.on(QueryCommand).resolves({ Items: [] });
     await expect(repo.listEmails("482913", { cursor: "notacursor" }))

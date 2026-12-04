@@ -668,6 +668,20 @@ describe("contactOperator", () => {
 });
 
 describe("waitForEmail replyTo filter", () => {
+  it("widens the lookback to 7 days for replyTo checks (late operator replies must not read as timedOut)", async () => {
+    const listEmails = vi.fn(async (opts: { since?: string }) => {
+      void opts;
+      return { emails: [] };
+    });
+    const tools = makeTools(makeManager(makeClient({ listEmails })));
+    await tools.waitForEmail({ replyTo: "OUT1", timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const replyToSince = Date.now() - Date.parse(listEmails.mock.calls[0]![0].since!);
+    expect(replyToSince).toBeGreaterThan(6.9 * 24 * 3_600_000);
+    await tools.waitForEmail({ timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const defaultSince = Date.now() - Date.parse(listEmails.mock.calls[1]![0].since!);
+    expect(defaultSince).toBeLessThan(16 * 60_000);
+  });
+
   it("matches only the summary carrying the outbound id", async () => {
     const listEmails = vi.fn(async () => ({ emails: [
       { id: "e1", from: "x@y.z", subject: "other", receivedAt: "t" },

@@ -57,11 +57,12 @@ function makeDeps(overrides: Record<string, unknown> = {}): Deps {
     } as never,
     outbound: {
       putOutbound: vi.fn(async () => {}),
-      countSince: (overrides.countSince as never) ?? vi.fn(async () => 0),
+      consumeSlot: (overrides.consumeSlot as never) ?? vi.fn(async () => true),
     } as never,
     sendEmail: vi.fn(async () => ({ sesMessageId: "ses-abc" })),
     outboundHourlyLimit: 10,
     outboundDailyLimit: 50,
+    outboundFleetDailyLimit: 200,
     readBody: vi.fn(async () => ({ text: "", links: [] })),
     fleetKeyRequired: true,
     publicRepos: [],
@@ -113,13 +114,30 @@ describe("outbound attack surface", () => {
   });
 
   it("mode/channel variations cannot bypass the rate limit", async () => {
-    const deps = makeDeps({ countSince: vi.fn(async () => 10) });
+    const deps = makeDeps({ consumeSlot: vi.fn(async () => false) });
     const app = createApp(deps);
     for (const extra of [{}, { mode: "ask" }, { channel: "email" }]) {
       const { path, init } = post({ subject: "s", body: "b", ...extra });
       expect((await app.request(path, init)).status).toBe(429);
     }
     expect(deps.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("the cap is enforced by atomic slot consumption, not a readable count a race can defeat", async () => {
+    // Model a full window shared across CONCURRENT requests: the conditional
+    // ADD admits exactly `limit` slots whatever the parallelism, because the
+    // check and the increment are one storage operation.
+    const slots: Record<string, number> = { h: 1, d: 1 };
+    const deps = makeDeps({ consumeSlot: vi.fn(async (key: string, bucket: string) =>
+      key === "FLEET" || slots[bucket[0]]-- > 0) });
+    const app = createApp(deps);
+    const results = await Promise.all(Array.from({ length: 10 }, () => {
+      const { path, init } = post({ subject: "s", body: "b" });
+      return app.request(path, init);
+    }));
+    expect(results.filter((r) => r.status === 201)).toHaveLength(1);
+    expect(results.filter((r) => r.status === 429)).toHaveLength(9);
+    expect(deps.sendEmail).toHaveBeenCalledTimes(1);
   });
 
   it("no response branch ever contains the contact's email address", async () => {

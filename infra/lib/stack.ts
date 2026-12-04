@@ -114,9 +114,12 @@ export class AgentIdentityStack extends Stack {
         // holding the fleet key can then mint identities born with these
         // capabilities, so list only what every fleet-key holder may have.
         AUTO_CAPABILITIES: this.node.tryGetContext("autoCapabilities") ?? "",
-        // Per-identity outbound email caps (operator contact channel).
+        // Outbound email caps (operator contact channel): per identity, plus
+        // a fleet-wide daily total so per-identity caps cannot be multiplied
+        // by minting identities.
         OUTBOUND_HOURLY_LIMIT: this.node.tryGetContext("outboundHourlyLimit") ?? "10",
         OUTBOUND_DAILY_LIMIT: this.node.tryGetContext("outboundDailyLimit") ?? "50",
+        OUTBOUND_FLEET_DAILY_LIMIT: this.node.tryGetContext("outboundFleetDailyLimit") ?? "200",
       },
     });
     table.grantReadWriteData(apiFn);
