@@ -247,9 +247,9 @@ wrapper depends on it) (or with
 `npm stage approve <stage-id> --otp <code>` — the `npm stage` command
 needs npm ≥ 11.15 / Node ≥ 22.14; older npm reports "Unknown command").
 The `NPM_TOKEN` repository
-secret is a granular **stage-only** token (rotate before it expires; the
-current one expires 2026-12-21), so a leaked token can never push a version
-live without a 2FA'd human approval.
+secret is a granular **stage-only** token limited to these two packages
+(rotate before it expires; the current one expires 2027-03-04), so a leaked
+token can never push a version live without a 2FA'd human approval.
 
 **First publish of a new package (one-time bootstrap).** Staged publishing
 only works for packages that already exist on the registry, and a
