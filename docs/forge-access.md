@@ -17,7 +17,10 @@ Ed25519 identity, and it holds the forge credentials server-side and executes
   upstream (GitHub). Never creates a commit.
 - **`forge_commit`** — create a commit. Authorship is set server-side to the
   calling identity; the request carries no author field, so it cannot be
-  forged.
+  forged. An optional `baseSha` pins the commit's parent (see
+  [pinning the base](#pinning-the-base)).
+- **`forge_deliver`** — deliver a local branch or worktree (`base..HEAD`) as
+  one commit at any size, with its base pinned the same way.
 - **`forge_open_pr` / `forge_comment`** — open a PR/MR or comment, with a
   footer attributing the acting identity.
 - **`forge_update_pr`** — edit the title and/or body of a PR/MR the acting
@@ -99,6 +102,45 @@ level); `merge` is kept in the type only so that, should a commit land
 between the check and the sync, the ledger records the merge GitHub made
 rather than hides it. GitLab has no equivalent and needs none: each identity
 forks into its own namespace, so a stale GitLab fork is simply re-forked.
+
+## Pinning the base
+
+A commit request names a branch, not a parent. Without more, the proxy
+commits on the branch head, or creates a missing branch from the fork's
+default-branch head. If the change was diffed against a newer base than the
+fork has, the diff lands on an older tree, and every upstream change in
+between that touches the same files is silently reverted, while the call
+still reports success (#137).
+
+`forge_commit` takes an optional **`baseSha`**, and `forge_deliver` always
+sends one. `forge_deliver` resolves its `base` (a SHA or a ref name such as
+`origin/main`) locally, once, to a full commit SHA, and uses that one SHA for
+both the diff and the request. The proxy accepts only a full 40-character
+lowercase hex SHA, because the value reaches upstream URL paths. Then:
+
+| Branch on the fork | Result |
+|---|---|
+| missing | created at exactly `baseSha`. If the fork cannot see that commit: `base_not_found` (409). Run `forge_sync` on the fork, then deliver again. The proxy never falls back to another parent. |
+| head is the base, or the base is an ancestor of the head (a follow-up push with the original base) | committed on the head, as before. |
+| head is an ancestor of the base (the branch is behind) | GitHub: committed on the base, so the ref update is a lossless fast-forward. GitLab: refused (`base_conflict`), because moving the branch needs `force`, which is not atomic against a concurrent push. Deliver to a new branch. |
+| diverged from the base, or unrelated | refused (`base_conflict`, 409). Deliver to a new branch from the base. |
+
+Both refusals come before anything is written. `forge_deliver` (and
+`forge_commit` with `baseSha`) first calls a read-only preflight,
+`POST /forge/:service/commit-base`, which is pinned to the fork namespace
+like the commit. Blobs are uploaded only after it answers. The commit route
+runs the same check again.
+
+Every commit result carries **`parentSha`**, the parent the commit was really
+built on. On GitHub it also carries **`treeSha`**. GitLab's API exposes no
+tree id, so it is absent there. Check `parentSha` before opening a PR.
+
+**Version skew.** The proxy deploys separately from the npm client. An older
+proxy ignores `baseSha` and has no preflight route. The client then still
+commits, but the result carries a **`warning`** that the parent is
+unconfirmed, never plain success. A `parentSha` that differs from the
+preflight's answer (the branch moved in between) is flagged the same way. An
+old client against a new proxy sends no `baseSha` and behaves as before.
 
 ## Why GitLab beats GitHub for agents
 

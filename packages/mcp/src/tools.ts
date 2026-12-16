@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   isPinnedLink, matchesSenderDomain,
-  type AgentStatusState, type AgentStatusView, type CommitChange, type EmailSummary, type RepoRef,
+  type AgentStatusState, type AgentStatusView, type CommitBaseResult, type CommitChange,
+  type CommitResult, type EmailSummary, type RepoRef,
 } from "@agent-identity/shared";
 import type { ClaimManager, IdentityStatus } from "./claim-manager.js";
 import { readInside, resolveInside } from "./sandbox.js";
@@ -94,6 +95,38 @@ export function makeTools(
     service === "github"
       ? { path, content }
       : { path, content: Buffer.from(content, "utf8").toString("base64") };
+
+  // #137 base pinning. A full lowercase hex SHA is all the proxy accepts.
+  const isFullSha = (v: string) => /^[0-9a-f]{40}$/.test(v);
+  // Read-only preflight, run BEFORE any blob upload so a refusal (fork
+  // behind its upstream, diverged branch) writes nothing. Undefined: the
+  // proxy predates the route; verifyParent then flags the result.
+  const preflight = (service: string, ref: RepoRef, branch: string, baseSha: string) =>
+    manager.client().forgeCommitBase(service, ref, { branch, baseSha });
+  // Version skew: an old proxy ignores baseSha and reports no parent. A
+  // pinned commit whose parent is unconfirmed, or differs from the
+  // preflight's answer, is never returned as plain success.
+  const verifyParent = (
+    result: CommitResult, baseSha: string, plan: CommitBaseResult | undefined,
+  ): CommitResult & { warning?: string } => {
+    if (!result.parentSha) {
+      return {
+        ...result,
+        warning: `the proxy did not confirm the commit's parent (it predates base pinning, #137), `
+          + `so base ${baseSha} may have been ignored: check that ${result.sha}'s parent is `
+          + `${plan?.parentSha ?? baseSha} before opening a PR`,
+      };
+    }
+    const expected = plan?.parentSha ?? baseSha;
+    if (result.parentSha !== expected) {
+      return {
+        ...result,
+        warning: `commit ${result.sha} was built on ${result.parentSha}, not on ${expected} as `
+          + `planned for base ${baseSha} (the branch moved meanwhile): check the branch before opening a PR`,
+      };
+    }
+    return result;
+  };
 
   return {
     ensureIdentity(args: { require?: string[] } = {}) {
@@ -275,20 +308,28 @@ export function makeTools(
 
     async forgeCommit(args: {
       service?: string; owner: string; repo: string; branch: string;
-      message: string; files: ForgeCommitFile[];
+      message: string; files: ForgeCommitFile[]; baseSha?: string;
     }) {
       try {
         const service = args.service ?? "github";
         const ref: RepoRef = { owner: args.owner, name: args.repo };
+        const { baseSha } = args;
+        if (baseSha !== undefined && !isFullSha(baseSha)) {
+          return { error: `baseSha must be a full 40-character lowercase hex commit SHA, got "${baseSha}"` };
+        }
+        const plan = baseSha ? await preflight(service, ref, args.branch, baseSha) : undefined;
+        const pinned = baseSha ? { baseSha } : {};
+        const done = (r: CommitResult) => (baseSha ? verifyParent(r, baseSha, plan) : r);
         // Small-path back-compat: an all-inline change still routes through the
         // original /commit path, byte-for-byte the old behavior.
         const allInline = args.files.every((f) =>
           typeof f.content === "string" && f.contentPath === undefined && f.deleted !== true);
         if (allInline) {
-          return await manager.client().forgeCommit(service, ref, {
+          return done(await manager.client().forgeCommit(service, ref, {
             branch: args.branch, message: args.message,
             files: args.files.map((f) => ({ path: f.path, content: f.content as string })),
-          });
+            ...pinned,
+          }));
         }
         const changes: CommitChange[] = [];
         for (const f of args.files) {
@@ -305,9 +346,9 @@ export function makeTools(
             return { error: `file "${f.path}" needs one of content, contentPath, or deleted:true` };
           }
         }
-        return await manager.client().forgeCommitChanges(service, ref, {
-          branch: args.branch, message: args.message, changes,
-        });
+        return done(await manager.client().forgeCommitChanges(service, ref, {
+          branch: args.branch, message: args.message, changes, ...pinned,
+        }));
       } catch (err) {
         return { error: (err as Error).message };
       }
@@ -329,10 +370,24 @@ export function makeTools(
         const realDir = env.resolvePath(env.cwd(), args.dir);
         const inside = (await env.git(["rev-parse", "--is-inside-work-tree"], realDir)).trim();
         if (inside !== "true") return { error: `not a git repository: ${args.dir}` };
+        // #137: resolve base ONCE to a full commit SHA. That one SHA drives
+        // both the local diff and the proxy's parent pinning, so a ref that
+        // moves mid-delivery (origin/main after a fetch) cannot split them.
+        let baseSha = "";
+        try {
+          baseSha = (await env.git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", `${args.base}^{commit}`], realDir)).trim();
+        } catch { /* reported below */ }
+        if (!isFullSha(baseSha)) {
+          return { error: `base "${args.base}" does not name a commit in ${args.dir}` };
+        }
         // --no-renames so every path is a plain A/M/D/T we can read or delete;
         // base..HEAD delivers the committed branch relative to base.
         const out = await env.git(
-          ["diff", "--name-status", "--no-renames", `${args.base}..HEAD`], realDir);
+          ["diff", "--name-status", "--no-renames", `${baseSha}..HEAD`], realDir);
+        if (!out.trim()) return { error: `no changes to deliver between ${args.base} and HEAD` };
+        // Before any blob upload: a refused base writes nothing.
+        const plan = await preflight(service, ref, args.branch, baseSha);
         const changes: CommitChange[] = [];
         for (const line of out.split("\n")) {
           if (!line.trim()) continue;
@@ -353,9 +408,9 @@ export function makeTools(
         if (changes.length === 0) {
           return { error: `no changes to deliver between ${args.base} and HEAD` };
         }
-        return await manager.client().forgeCommitChanges(service, ref, {
-          branch: args.branch, message: args.message, changes,
-        });
+        return verifyParent(await manager.client().forgeCommitChanges(service, ref, {
+          branch: args.branch, message: args.message, changes, baseSha,
+        }), baseSha, plan);
       } catch (err) {
         return { error: (err as Error).message };
       }

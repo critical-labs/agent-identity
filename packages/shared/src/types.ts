@@ -72,6 +72,12 @@ export interface CommitSpec {
   branch: string;
   message: string;
   files: ForgeFile[];
+  /** Pin the commit's parent (#137): a full commit SHA the change was made
+   *  against. A missing branch is created at exactly this SHA; an existing
+   *  branch is committed on only when the base is related to it (see
+   *  docs/forge-access.md). Absent: the branch head, or a missing branch is
+   *  created from the repo's default-branch head, as before. */
+  baseSha?: string;
 }
 
 /** A single change in a size-agnostic (tree/actions-based) commit (#118).
@@ -92,6 +98,12 @@ export interface CommitChangesSpec {
   branch: string;
   message: string;
   changes: CommitChange[];
+  /** Pin the commit's parent (#137): a full commit SHA the change was made
+   *  against. A missing branch is created at exactly this SHA; an existing
+   *  branch is committed on only when the base is related to it (see
+   *  docs/forge-access.md). Absent: the branch head, or a missing branch is
+   *  created from the repo's default-branch head, as before. */
+  baseSha?: string;
 }
 
 /** Payload for the blob-upload port (#118): one file's bytes, base64. */
@@ -125,6 +137,25 @@ export interface RepoInfo {
 export interface CommitResult {
   sha: string;
   url: string;
+  /** The parent the commit was actually built on (#137). Absent from
+   *  proxies predating the field: a caller that pinned a base must treat a
+   *  missing value as unconfirmed, never as success. */
+  parentSha?: string;
+  /** The commit's tree SHA (#137). Absent on GitLab (its API exposes no
+   *  tree id) and from proxies predating the field. */
+  treeSha?: string;
+}
+
+/** Where a commit with a pinned base would be parented (#137): the
+ *  read-only preflight a client runs before uploading anything. */
+export interface CommitBaseSpec {
+  branch: string;
+  baseSha: string;
+}
+
+export interface CommitBaseResult {
+  parentSha: string;
+  branchExists: boolean;
 }
 
 /** An edit to a PR/MR the acting account opened. At least one field is

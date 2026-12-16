@@ -187,6 +187,107 @@ describe("GitlabForge.commitChanges", () => {
   });
 });
 
+describe("GitlabForge pinned base (#137)", () => {
+  const BASE = "ba5e000000000000000000000000000000000000";
+  const HEAD = "4ead000000000000000000000000000000000000";
+  const ref = { owner: "o", name: "r" };
+  const writes = (calls: { init: RequestInit }[]) =>
+    calls.filter((c) => (c.init.method ?? "GET") !== "GET");
+  const mergeBase = `GET ${P}/repository/merge_base?refs%5B%5D=${BASE}&refs%5B%5D=${HEAD}`;
+  const spec = {
+    branch: "feat-x", message: "m", baseSha: BASE,
+    changes: [{ path: "new.bin", content: "REVG" }],
+  };
+  const commitOk = {
+    [`POST ${P}/repository/commits`]: {
+      json: { id: "sha1", web_url: "https://gitlab.com/o/r/-/commit/sha1", parent_ids: [BASE] },
+    },
+  };
+
+  it("creates a missing branch at exactly baseSha via start_sha, probing files at the base", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
+      [`GET ${P}/repository/files/new.bin?ref=${BASE}`]: { status: 404, json: { message: "404" } },
+      ...commitOk,
+    });
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, spec, actor);
+    expect(r).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1", parentSha: BASE });
+    const body = JSON.parse(calls.find((c) => c.url === `${P}/repository/commits`)!.init.body as string);
+    expect(body.branch).toBe("feat-x");
+    expect(body.start_sha).toBe(BASE);
+    expect(body.force).toBeUndefined();
+    // Never branched from the default branch when a base is pinned.
+    expect(calls.some((c) => c.url === P || c.url.endsWith("/repository/branches"))).toBe(false);
+  });
+
+  it("refuses a base the project cannot see as base_not_found naming forge_sync, writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/commits/${BASE}`]: { status: 404, json: { message: "404" } },
+    });
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    const err = await forge.commitChanges(ref, spec, actor).catch((e: unknown) => e);
+    expect(err).toMatchObject({ kind: "base_not_found" });
+    expect((err as Error).message).toContain(BASE);
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("commits on the head (no start_sha) when the base is an ancestor of the branch", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { json: { commit: { id: HEAD } } },
+      [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
+      [mergeBase]: { json: { id: BASE } },
+      [`GET ${P}/repository/files/new.bin?ref=feat-x`]: { status: 404, json: { message: "404" } },
+      [`POST ${P}/repository/commits`]: {
+        json: { id: "sha1", web_url: "u", parent_ids: [HEAD] },
+      },
+    });
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, spec, actor);
+    expect(r.parentSha).toBe(HEAD);
+    const body = JSON.parse(calls.find((c) => c.url === `${P}/repository/commits`)!.init.body as string);
+    expect(body.start_sha).toBeUndefined();
+  });
+
+  it("refuses a branch BEHIND the base (no atomic fast-forward on GitLab), writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { json: { commit: { id: HEAD } } },
+      [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
+      [mergeBase]: { json: { id: HEAD } },
+    });
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    const err = await forge.commitChanges(ref, spec, actor).catch((e: unknown) => e);
+    expect(err).toMatchObject({ kind: "base_conflict" });
+    expect((err as Error).message).toMatch(/behind/);
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("refuses a diverged base as base_conflict, writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { json: { commit: { id: HEAD } } },
+      [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
+      [mergeBase]: { json: { id: "0ther00000000000000000000000000000000000" } },
+    });
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    await expect(forge.createCommit(ref, {
+      branch: "feat-x", message: "m", files: [{ path: "a", content: "A" }], baseSha: BASE,
+    }, actor)).rejects.toMatchObject({ kind: "base_conflict" });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("commitBase answers the parent with reads only", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { json: { commit: { id: BASE } } },
+    });
+    await expect(new GitlabForge({ credentials, fetch: fn })
+      .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor))
+      .resolves.toEqual({ parentSha: BASE, branchExists: true });
+    expect(writes(calls)).toEqual([]);
+  });
+});
+
 describe("GitlabForge.openPullRequest and comment", () => {
   it("opens an MR (iid becomes number)", async () => {
     const { fn, calls } = makeFetch({

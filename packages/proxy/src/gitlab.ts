@@ -1,5 +1,6 @@
 import type {
-  BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
+  BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
+  CommitChangesSpec, CommitResult, CommitSpec,
   ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
   RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
@@ -145,32 +146,94 @@ export class GitlabForge implements Forge {
     }
   }
 
+  /** #137: where a commit pinned to `baseSha` goes, reads only. A missing
+   *  branch is created at the base (commits API `start_sha`); an existing
+   *  branch is committed on only when the base is its head or an ancestor of
+   *  it. A branch BEHIND the base is refused: GitLab can only move it with
+   *  `force`, which is not atomic against a concurrent push. Diverged or
+   *  unrelated: refused, since the diff would silently revert work. */
+  private async planBase(
+    project: string, branch: string, baseSha: string, agentId: string,
+  ): Promise<{ head?: string; parentSha: string }> {
+    let head: string | undefined;
+    try {
+      const b = await this.gl<{ commit: { id: string } }>("GET",
+        `/projects/${project}/repository/branches/${encodeURIComponent(branch)}`, agentId);
+      head = b.commit.id;
+    } catch (err) {
+      if (!(err instanceof ForgeError && err.kind === "not_found")) throw err;
+    }
+    if (head === baseSha) return { head, parentSha: head };
+    try {
+      await this.gl("GET", `/projects/${project}/repository/commits/${encodeURIComponent(baseSha)}`, agentId);
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") {
+        throw new ForgeError("base_not_found",
+          `base ${baseSha} not found in ${decodeURIComponent(project)}; `
+          + "bring the fork up to date with its upstream first, then deliver again");
+      }
+      throw err;
+    }
+    if (head === undefined) return { parentSha: baseSha };
+    const mb = await this.gl<{ id: string }>("GET",
+      `/projects/${project}/repository/merge_base?refs%5B%5D=${encodeURIComponent(baseSha)}`
+      + `&refs%5B%5D=${encodeURIComponent(head)}`, agentId);
+    if (mb.id === baseSha) return { head, parentSha: head };
+    throw new ForgeError("base_conflict", mb.id === head
+      ? `branch ${branch} is behind base ${baseSha}; GitLab cannot fast-forward it atomically. `
+        + "Deliver to a new branch from the base instead"
+      : `base ${baseSha} and the branch head ${head} have diverged; committing would revert `
+        + "work on the branch. Deliver to a new branch from the base instead");
+  }
+
+  /** Get the branch ready for a commit: without a pinned base, auto-create it
+   *  as before (#93); with one (#137), plan the parent. Returns the ref that
+   *  file probes read and, for a new branch, the `start_sha` to post. */
+  private async prepareBranch(
+    project: string, branch: string, agentId: string, baseSha?: string,
+  ): Promise<{ probeRef: string; startSha?: string }> {
+    if (!baseSha) {
+      await this.ensureBranch(project, branch, agentId);
+      return { probeRef: branch };
+    }
+    const plan = await this.planBase(project, branch, baseSha, agentId);
+    return plan.head === undefined ? { probeRef: baseSha, startSha: baseSha } : { probeRef: branch };
+  }
+
+  async commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author): Promise<CommitBaseResult> {
+    const plan = await this.planBase(this.project(ref), spec.branch, spec.baseSha, actor.name);
+    return { parentSha: plan.parentSha, branchExists: plan.head !== undefined };
+  }
+
   /** Post the commit with authorship FORCED to the acting identity. The
    *  namespace pin (fork-namespace policy) and app-layer validation run in
    *  the proxy BEFORE this adapter is reached, so a rejected target writes
    *  nothing. */
   private async postCommit(
     p: string, branch: string, message: string,
-    actions: Record<string, unknown>[], actor: Author,
+    actions: Record<string, unknown>[], actor: Author, startSha?: string,
   ): Promise<CommitResult> {
-    const commit = await this.gl<{ id: string; web_url: string }>(
+    const commit = await this.gl<{ id: string; web_url: string; parent_ids?: string[] }>(
       "POST", `/projects/${p}/repository/commits`, actor.name, {
         branch, commit_message: message,
         author_name: actor.name, author_email: actor.email,
         actions,
+        ...(startSha ? { start_sha: startSha } : {}),
       });
-    return { sha: commit.id, url: commit.web_url };
+    // GitLab exposes no tree id, so treeSha stays absent here (#137).
+    const parentSha = commit.parent_ids?.[0];
+    return { sha: commit.id, url: commit.web_url, ...(parentSha ? { parentSha } : {}) };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
     const p = this.project(ref);
-    await this.ensureBranch(p, spec.branch, actor.name);
+    const { probeRef, startSha } = await this.prepareBranch(p, spec.branch, actor.name, spec.baseSha);
     const actions: Record<string, unknown>[] = [];
     for (const f of spec.files) {
-      const exists = await this.fileExists(p, f.path, spec.branch, actor.name);
+      const exists = await this.fileExists(p, f.path, probeRef, actor.name);
       actions.push({ action: exists ? "update" : "create", file_path: f.path, content: f.content });
     }
-    return this.postCommit(p, spec.branch, spec.message, actions, actor);
+    return this.postCommit(p, spec.branch, spec.message, actions, actor, startSha);
   }
 
   /** GitLab's commits API carries content inline, so there is no separate
@@ -192,7 +255,7 @@ export class GitlabForge implements Forge {
    *  exceed it — GitHub's per-file blob streaming has no such ceiling. */
   async commitChanges(ref: RepoRef, spec: CommitChangesSpec, actor: Author): Promise<CommitResult> {
     const p = this.project(ref);
-    await this.ensureBranch(p, spec.branch, actor.name);
+    const { probeRef, startSha } = await this.prepareBranch(p, spec.branch, actor.name, spec.baseSha);
     const actions: Record<string, unknown>[] = [];
     for (const c of spec.changes) {
       if ("deleted" in c) {
@@ -204,13 +267,13 @@ export class GitlabForge implements Forge {
           "invalid",
           "gitlab commits carry content inline; blob references are not supported", 400);
       }
-      const exists = await this.fileExists(p, c.path, spec.branch, actor.name);
+      const exists = await this.fileExists(p, c.path, probeRef, actor.name);
       actions.push({
         action: exists ? "update" : "create",
         file_path: c.path, content: c.content, encoding: "base64",
       });
     }
-    return this.postCommit(p, spec.branch, spec.message, actions, actor);
+    return this.postCommit(p, spec.branch, spec.message, actions, actor, startSha);
   }
 
   async openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author): Promise<PrResult> {

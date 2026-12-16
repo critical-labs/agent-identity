@@ -1,6 +1,7 @@
 import {
   canonicalString, sign, type ActivityEvent, type AgentIdentity, type AgentStatusState,
-  type AgentStatusView, type BlobResult, type CommentResult, type CommitChangesSpec,
+  type AgentStatusView, type BlobResult, type CommentResult, type CommitBaseResult,
+  type CommitBaseSpec, type CommitChangesSpec,
   type CommitResult, type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
   type Keypair, type OutboundMode, type OutboundResult,
@@ -169,6 +170,28 @@ export class AgentIdentityClient {
   forgeCommitChanges(service: string, ref: RepoRef, spec: CommitChangesSpec): Promise<CommitResult> {
     return this.request("POST", `/forge/${service}/commit-changes`,
       JSON.stringify({ owner: ref.owner, repo: ref.name, ...spec }));
+  }
+
+  /** Read-only preflight for a commit with a pinned base (#137): the parent
+   *  the commit would get, or the proxy's refusal (base_not_found,
+   *  base_conflict) as a thrown error. Resolves undefined when the proxy
+   *  predates the route (a bare, non-JSON 404): the caller then cannot rely on
+   *  the base being honoured and must say so. */
+  async forgeCommitBase(
+    service: string, ref: RepoRef, spec: CommitBaseSpec,
+  ): Promise<CommitBaseResult | undefined> {
+    try {
+      return await this.request<CommitBaseResult>("POST", `/forge/${service}/commit-base`,
+        JSON.stringify({ owner: ref.owner, repo: ref.name, ...spec }));
+    } catch (err) {
+      const m = /^API 404: ([\s\S]*)$/.exec((err as Error).message);
+      if (m) {
+        let body: unknown;
+        try { body = JSON.parse(m[1]!); } catch { /* not the proxy's JSON */ }
+        if (!(body && typeof body === "object" && "error" in body)) return undefined;
+      }
+      throw err;
+    }
   }
 
   forgeOpenPr(service: string, ref: RepoRef, spec: PrSpec): Promise<PrResult> {

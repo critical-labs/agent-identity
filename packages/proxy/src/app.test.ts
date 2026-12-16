@@ -1,7 +1,7 @@
 import type { AgentRecord, NoncesRepo } from "@agent-identity/api";
 import {
   canonicalString, generateKeypair, parseRepoAllowlist, publicView, sign,
-  type ActivityEvent, type BlobSpec, type CommitChangesSpec, type CommitSpec,
+  type ActivityEvent, type BlobSpec, type CommitBaseSpec, type CommitChangesSpec, type CommitSpec,
   type IssueSpec, type IssueUpdateSpec, type PrSpec, type PrUpdateSpec, type RepoRef, type RepoVisibility, type SyncResult,
 } from "@agent-identity/shared";
 import { describe, expect, it, vi } from "vitest";
@@ -56,6 +56,11 @@ export class FakeForge implements Forge {
     this.calls.push(["commitChanges", ref, spec, actor]);
     if (this.failWith) throw this.failWith;
     return { sha: "c1", url: "https://forge/c1" };
+  }
+  async commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author) {
+    this.calls.push(["commitBase", ref, spec, actor]);
+    if (this.failWith) throw this.failWith;
+    return { parentSha: spec.baseSha, branchExists: false };
   }
   async openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author) {
     this.calls.push(["openPullRequest", ref, spec, actor]);
@@ -285,6 +290,104 @@ describe("POST /forge/:service/blob", () => {
     expect(res.status).toBe(403);
     expect((await res.json()).error).toBe("denied");
     expect(forge.calls.some((c) => c[0] === "putBlob")).toBe(false);
+  });
+});
+
+describe("pinned commit base (#137)", () => {
+  const BASE = "ba5e00000000000000000000000000000000beef";
+  const commitPath = "/forge/github/commit";
+  const changesPath = "/forge/github/commit-changes";
+  const basePath = "/forge/github/commit-base";
+  const post = async (app: ReturnType<typeof createProxyApp>, path: string, b: unknown) => {
+    const body = JSON.stringify(b);
+    return app.request(path, { ...signed("POST", path, body), body });
+  };
+  const commitBody = {
+    owner: "fork-acct", repo: "r", branch: "feat-x", message: "m",
+    files: [{ path: "a", content: "A" }],
+  };
+  const changesBody = {
+    owner: "fork-acct", repo: "r", branch: "feat-x", message: "m",
+    changes: [{ path: "a", blobSha: "b1" }],
+  };
+
+  it("passes a full-SHA baseSha through on /commit and /commit-changes", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    expect((await post(app, commitPath, { ...commitBody, baseSha: BASE })).status).toBe(200);
+    expect((await post(app, changesPath, { ...changesBody, baseSha: BASE })).status).toBe(200);
+    expect((forge.calls[0]![2] as CommitSpec).baseSha).toBe(BASE);
+    expect((forge.calls[1]![2] as CommitChangesSpec).baseSha).toBe(BASE);
+  });
+
+  it("sends no baseSha key at all when the request has none (old behaviour)", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    await post(app, changesPath, changesBody);
+    expect(Object.keys(forge.calls[0]![2] as object)).not.toContain("baseSha");
+  });
+
+  it("returns parentSha and treeSha from the adapter", async () => {
+    const { deps, forge } = makeDeps();
+    forge.commitChanges = async () => ({ sha: "c1", url: "u", parentSha: BASE, treeSha: "t1" });
+    const app = createProxyApp(deps);
+    const res = await post(app, changesPath, { ...changesBody, baseSha: BASE });
+    expect(await res.json()).toEqual({ sha: "c1", url: "u", parentSha: BASE, treeSha: "t1" });
+  });
+
+  it("400s a malformed baseSha on every route, before the adapter is reached", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    for (const bad of [
+      "", "main", "origin/main", BASE.slice(0, 39), `${BASE}0`, BASE.toUpperCase(),
+      `${BASE.slice(0, 38)}/x`, "../../../../critical-labs/agent-identity", 42, null,
+    ]) {
+      expect((await post(app, commitPath, { ...commitBody, baseSha: bad })).status).toBe(400);
+      expect((await post(app, changesPath, { ...changesBody, baseSha: bad })).status).toBe(400);
+      expect((await post(app, basePath, { owner: "fork-acct", repo: "r", branch: "b", baseSha: bad }))
+        .status).toBe(400);
+    }
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("POST /commit-base asks the adapter, read-only, and returns the planned parent", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const res = await post(app, basePath, { owner: "fork-acct", repo: "r", branch: "feat-x", baseSha: BASE });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ parentSha: BASE, branchExists: false });
+    expect(forge.calls[0]).toEqual([
+      "commitBase", { owner: "fork-acct", name: "r" }, { branch: "feat-x", baseSha: BASE },
+      { name: "482913", email: "482913@agents.example" },
+    ]);
+  });
+
+  it("POST /commit-base requires baseSha and a valid branch", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    expect((await post(app, basePath, { owner: "fork-acct", repo: "r", branch: "b" })).status).toBe(400);
+    expect((await post(app, basePath, { owner: "fork-acct", repo: "r", branch: "a/../b", baseSha: BASE }))
+      .status).toBe(400);
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("POST /commit-base is fork-namespace pinned like the commit it precedes", async () => {
+    const { deps, forge } = makeDeps({ policy: forkNamespacePolicy({ githubForkOwner: "fork-acct" }) });
+    const app = createProxyApp(deps);
+    const res = await post(app, basePath, { owner: "critical-labs", repo: "r", branch: "b", baseSha: BASE });
+    expect(res.status).toBe(403);
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("maps base_not_found and base_conflict to 409 with the detail", async () => {
+    for (const kind of ["base_not_found", "base_conflict"] as const) {
+      const { deps, forge } = makeDeps();
+      forge.failWith = new ForgeError(kind, `${kind}: sync the fork first (forge_sync)`);
+      const app = createProxyApp(deps);
+      const res = await post(app, basePath, { owner: "fork-acct", repo: "r", branch: "b", baseSha: BASE });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: kind, detail: `${kind}: sync the fork first (forge_sync)` });
+    }
   });
 });
 

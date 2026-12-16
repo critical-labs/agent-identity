@@ -1,5 +1,6 @@
 import type {
-  BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
+  BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
+  CommitChangesSpec, CommitResult, CommitSpec,
   ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
   RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
@@ -136,38 +137,112 @@ export class GithubForge implements Forge {
     return { defaultBranch: repo.default_branch, headSha: head.object.sha };
   }
 
-  /** Head sha of the branch, auto-creating it when missing (issue #93):
-   *  the ref is created from THIS repo's default-branch head — never the
-   *  source repo's — so a fresh fork needs no raw-PAT branch setup. Runs
-   *  only inside createCommit, which the proxy policy-gates before any call. */
-  private async resolveBranchHead(r: string, branch: string, agentId: string): Promise<string> {
-    // Encoded so the branch stays ONE path unit: an unencoded branch would
-    // let dot segments re-target the ref URLs outside `r` (fetch normalizes
-    // them before the request leaves the process).
-    const ref = `${r}/git/ref/heads/${encodeURIComponent(branch)}`;
+  /** The branch's head sha, or undefined when the branch does not exist.
+   *  The branch is encoded so it stays ONE path unit: an unencoded branch
+   *  would let dot segments re-target the ref URLs outside `r` (fetch
+   *  normalizes them before the request leaves the process). */
+  private async readBranchHead(r: string, branch: string, agentId: string): Promise<string | undefined> {
     try {
-      const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
+      const head = await this.gh<{ object: { sha: string } }>(
+        "GET", `${r}/git/ref/heads/${encodeURIComponent(branch)}`, agentId, undefined, true);
       return head.object.sha;
     } catch (err) {
-      if (!(err instanceof ForgeError && err.kind === "not_found")) throw err;
+      if (err instanceof ForgeError && err.kind === "not_found") return undefined;
+      throw err;
     }
-    // An empty repo (fresh fork still importing) 404s here — the existing
-    // retryable not_found, not a new error class.
-    const repo = await this.gh<{ default_branch: string }>("GET", r, agentId, undefined, true);
-    const def = await this.gh<{ object: { sha: string } }>(
-      "GET", `${r}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`, agentId, undefined, true);
+  }
+
+  /** #137: a pinned base the repo cannot see means the fork is behind its
+   *  upstream. Never fall back to another parent. */
+  private static baseNotFound(r: string, baseSha: string): ForgeError {
+    return new ForgeError("base_not_found",
+      `base ${baseSha} not found in ${r.replace(/^\/repos\//, "")}; `
+      + "sync the fork first (forge_sync), then deliver again");
+  }
+
+  /** #137: fail unless `baseSha` is a commit this repo can read. */
+  private async assertCommitVisible(r: string, baseSha: string, agentId: string): Promise<void> {
+    try {
+      await this.gh("GET", `${r}/git/commits/${baseSha}`, agentId, undefined, true);
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") throw GithubForge.baseNotFound(r, baseSha);
+      throw err;
+    }
+  }
+
+  /** #137: where a commit pinned to `baseSha` goes on a branch at `head`.
+   *  The base is the head or one of its ancestors (a follow-up push): on the
+   *  head. The head is an ancestor of the base (the branch is behind): on the
+   *  base, so the non-force ref update is a lossless fast-forward. Diverged
+   *  or unrelated: refused, because a diff taken against the base and applied
+   *  to the head would silently revert work. Reads only. */
+  private async parentForBase(r: string, head: string, baseSha: string, agentId: string): Promise<string> {
+    if (head === baseSha) return head;
+    let status: string;
+    try {
+      ({ status } = await this.gh<{ status: string }>(
+        "GET", `${r}/compare/${baseSha}...${head}`, agentId, undefined, true));
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") throw GithubForge.baseNotFound(r, baseSha);
+      throw err;
+    }
+    if (status === "ahead" || status === "identical") return head;
+    if (status === "behind") return baseSha;
+    throw new ForgeError("base_conflict",
+      `base ${baseSha} and the branch head ${head} have diverged; committing would revert `
+      + "work on the branch. Deliver to a new branch from the base instead");
+  }
+
+  /** The parent for a commit on `branch`, auto-creating the branch when it
+   *  is missing (issue #93). Without a pinned base the ref is created from
+   *  THIS repo's default-branch head — never the source repo's — so a fresh
+   *  fork needs no raw-PAT branch setup. With `baseSha` (#137) it is created
+   *  at exactly that commit, and an existing branch goes through
+   *  parentForBase. Runs only inside commitTree, which the proxy
+   *  policy-gates before any call. */
+  private async resolveBranchHead(
+    r: string, branch: string, agentId: string, baseSha?: string,
+  ): Promise<string> {
+    const head = await this.readBranchHead(r, branch, agentId);
+    if (head !== undefined) return baseSha ? this.parentForBase(r, head, baseSha, agentId) : head;
+    let start: string;
+    if (baseSha) {
+      await this.assertCommitVisible(r, baseSha, agentId);
+      start = baseSha;
+    } else {
+      // An empty repo (fresh fork still importing) 404s here — the existing
+      // retryable not_found, not a new error class.
+      const repo = await this.gh<{ default_branch: string }>("GET", r, agentId, undefined, true);
+      const def = await this.gh<{ object: { sha: string } }>(
+        "GET", `${r}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`, agentId, undefined, true);
+      start = def.object.sha;
+    }
     try {
       await this.gh("POST", `${r}/git/refs`, agentId,
-        { ref: `refs/heads/${branch}`, sha: def.object.sha }, true);
-      return def.object.sha;
+        { ref: `refs/heads/${branch}`, sha: start }, true);
+      return start;
     } catch (err) {
-      // The ref appeared between check and create — commit onto it as-is.
+      // The ref appeared between check and create — commit onto it as-is,
+      // under the same base rules as any existing branch.
       if (err instanceof ForgeError && err.upstream === 422 && /already exists/i.test(err.message)) {
-        const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
-        return head.object.sha;
+        const raced = await this.readBranchHead(r, branch, agentId);
+        if (raced === undefined) throw err;
+        return baseSha ? this.parentForBase(r, raced, baseSha, agentId) : raced;
       }
       throw err;
     }
+  }
+
+  /** Read-only preflight for a pinned base (#137): the same decision
+   *  resolveBranchHead makes, minus the ref creation. */
+  async commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author): Promise<CommitBaseResult> {
+    const r = this.repoPath(ref);
+    const head = await this.readBranchHead(r, spec.branch, actor.name);
+    if (head === undefined) {
+      await this.assertCommitVisible(r, spec.baseSha, actor.name);
+      return { parentSha: spec.baseSha, branchExists: false };
+    }
+    return { parentSha: await this.parentForBase(r, head, spec.baseSha, actor.name), branchExists: true };
   }
 
   /** One tree entry as the git-data API expects it. An add/modify sets
@@ -187,7 +262,7 @@ export class GithubForge implements Forge {
   private async commitTree(
     r: string, branch: string, message: string,
     entries: { path: string; content?: string; sha?: string | null }[],
-    actor: Author,
+    actor: Author, baseSha?: string,
   ): Promise<CommitResult> {
     // Resolve the signer FIRST: a partially-configured signer fails closed
     // (throws), and doing it before any upstream call guarantees a
@@ -195,7 +270,7 @@ export class GithubForge implements Forge {
     // move. When signing is off this returns undefined (unsigned, as before).
     const signer = await this.opts.credentials.resolveCommitSigner("github", actor.name);
 
-    const headSha = await this.resolveBranchHead(r, branch, actor.name);
+    const headSha = await this.resolveBranchHead(r, branch, actor.name, baseSha);
     const baseCommit = await this.gh<{ tree: { sha: string } }>(
       "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true);
     const tree = await this.gh<{ sha: string }>("POST", `${r}/git/trees`, actor.name, {
@@ -234,13 +309,13 @@ export class GithubForge implements Forge {
       "POST", `${r}/git/commits`, actor.name, body, true);
     await this.gh("PATCH", `${r}/git/refs/heads/${encodeURIComponent(branch)}`, actor.name,
       { sha: commit.sha, force: false }, true);
-    return { sha: commit.sha, url: commit.html_url };
+    return { sha: commit.sha, url: commit.html_url, parentSha: headSha, treeSha: tree.sha };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
     const r = this.repoPath(ref);
     return this.commitTree(r, spec.branch, spec.message,
-      spec.files.map((f) => ({ path: f.path, content: f.content })), actor);
+      spec.files.map((f) => ({ path: f.path, content: f.content })), actor, spec.baseSha);
   }
 
   async putBlob(ref: RepoRef, spec: BlobSpec, actor: Author): Promise<BlobResult> {
@@ -261,7 +336,7 @@ export class GithubForge implements Forge {
       if ("blobSha" in c) return { path: c.path, sha: c.blobSha };
       return { path: c.path, content: c.content };
     });
-    return this.commitTree(r, spec.branch, spec.message, entries, actor);
+    return this.commitTree(r, spec.branch, spec.message, entries, actor, spec.baseSha);
   }
 
   async openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author): Promise<PrResult> {

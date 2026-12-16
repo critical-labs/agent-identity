@@ -107,7 +107,8 @@ describe("GithubForge.createCommit", () => {
     const { fn, calls } = makeFetch(routes);
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
-    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1" });
+    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
+      parentSha: "head1", treeSha: "tree1" });
 
     const treeCall = calls.find((c) => c.url.endsWith("/git/trees"))!;
     expect(JSON.parse(treeCall.init.body as string)).toEqual({
@@ -157,7 +158,8 @@ describe("GithubForge.createCommit branch auto-create", () => {
     });
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
-    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1" });
+    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
+      parentSha: "defhead", treeSha: "tree1" });
 
     const refCreate = calls.findIndex((c) => c.url.endsWith("/git/refs") && c.init.method === "POST");
     expect(refCreate).toBeGreaterThan(-1);
@@ -185,7 +187,8 @@ describe("GithubForge.createCommit branch auto-create", () => {
     });
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
-    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1" });
+    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
+      parentSha: "racedhead", treeSha: "tree1" });
     const commitPost = calls.find((c) => c.url.endsWith("/git/commits") && c.init.method === "POST")!;
     expect(JSON.parse(commitPost.init.body as string).parents).toEqual(["racedhead"]);
   });
@@ -247,7 +250,8 @@ describe("GithubForge.commitChanges", () => {
         { path: "gone.txt", deleted: true },
       ],
     }, actor);
-    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1" });
+    expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
+      parentSha: "head1", treeSha: "tree1" });
 
     const treeCall = calls.find((c) => c.url.endsWith("/git/trees"))!;
     expect(JSON.parse(treeCall.init.body as string)).toEqual({
@@ -300,6 +304,161 @@ describe("GithubForge.commitChanges", () => {
     expect(calls.filter((c) => c.url.endsWith("/git/commits") && c.init.method === "POST").length).toBe(1);
     const treeBody = JSON.parse(calls.find((c) => c.url.endsWith("/git/trees"))!.init.body as string);
     expect(treeBody.tree).toHaveLength(40);
+  });
+});
+
+describe("GithubForge pinned base (#137)", () => {
+  // The base the agent diffed against; a branch head; a commit only upstream.
+  const BASE = "ba5e000000000000000000000000000000000000";
+  const HEAD = "4ead000000000000000000000000000000000000";
+  const ref = { owner: "o", name: "r" };
+  const writes = (calls: { init: RequestInit }[]) =>
+    calls.filter((c) => (c.init.method ?? "GET") !== "GET");
+  const commitTail = (parent: string, branch: string) => ({
+    [`GET ${B}/git/commits/${parent}`]: { json: { tree: { sha: "tree0" } } },
+    [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
+    [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
+    [`PATCH ${B}/git/refs/heads/${branch}`]: { json: {} },
+  });
+  const parentsOf = (calls: { url: string; init: RequestInit }[]) => JSON.parse(
+    calls.find((c) => c.url.endsWith("/git/commits") && c.init.method === "POST")!.init.body as string,
+  ).parents;
+  const changes = { message: "m", changes: [{ path: "a", blobSha: "b1" }], baseSha: BASE };
+
+  it("creates a missing branch at exactly baseSha, never the fork's default head", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      [`POST ${B}/git/refs`]: { status: 201, json: {} },
+      ...commitTail(BASE, "feat-x"),
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
+    expect(r).toMatchObject({ sha: "commit1", parentSha: BASE, treeSha: "tree1" });
+    const create = calls.find((c) => c.url.endsWith("/git/refs") && c.init.method === "POST")!;
+    expect(JSON.parse(create.init.body as string)).toEqual({ ref: "refs/heads/feat-x", sha: BASE });
+    expect(parentsOf(calls)).toEqual([BASE]);
+    // The default branch is never consulted when a base is pinned.
+    expect(calls.some((c) => c.url === B || c.url.endsWith("/git/ref/heads/main"))).toBe(false);
+  });
+
+  it("refuses a base the fork cannot see as base_not_found naming forge_sync, writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      [`GET ${B}/git/commits/${BASE}`]: { status: 404, json: { message: "Not Found" } },
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const err = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ForgeError);
+    expect(err).toMatchObject({ kind: "base_not_found" });
+    expect((err as Error).message).toMatch(/forge_sync/);
+    expect((err as Error).message).toContain(BASE);
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("commits on the branch head when the head IS the base (no compare)", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: BASE } } },
+      ...commitTail(BASE, "feat-x"),
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
+    expect(r.parentSha).toBe(BASE);
+    expect(calls.some((c) => c.url.includes("/compare/"))).toBe(false);
+  });
+
+  it("commits on the head for a follow-up push whose base is an ancestor of the branch", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "ahead", ahead_by: 1, behind_by: 0 } },
+      ...commitTail(HEAD, "feat-x"),
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
+    expect(r.parentSha).toBe(HEAD);
+    expect(parentsOf(calls)).toEqual([HEAD]);
+  });
+
+  it("parents on the base when the branch is BEHIND it, so the ref update is a lossless fast-forward", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "behind", ahead_by: 0, behind_by: 4 } },
+      ...commitTail(BASE, "feat-x"),
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
+    expect(r.parentSha).toBe(BASE);
+    expect(parentsOf(calls)).toEqual([BASE]);
+    const patch = calls.find((c) => c.init.method === "PATCH")!;
+    expect(JSON.parse(patch.init.body as string)).toEqual({ sha: "commit1", force: false });
+  });
+
+  it("refuses a base that diverged from the branch as base_conflict, writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "diverged", ahead_by: 1, behind_by: 2 } },
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor))
+      .rejects.toMatchObject({ kind: "base_conflict" });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("maps a compare 404 (base unknown to the fork) to base_not_found, writing NOTHING", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { status: 404, json: { message: "Not Found" } },
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.createCommit(ref, {
+      branch: "feat-x", message: "m", files: [{ path: "a", content: "A" }], baseSha: BASE,
+    }, actor)).rejects.toMatchObject({ kind: "base_not_found" });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("re-applies the base rules when the branch appears between check and create", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: [
+        { status: 404, json: { message: "Not Found" } },
+        { json: { object: { sha: HEAD } } },
+      ],
+      [`POST ${B}/git/refs`]: { status: 422, json: { message: "Reference already exists" } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "diverged" } },
+      ...commitTail(BASE, "feat-x"),
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor))
+      .rejects.toMatchObject({ kind: "base_conflict" });
+    expect(calls.some((c) => c.url.endsWith("/git/trees"))).toBe(false);
+  });
+
+  it("commitBase answers the parent with reads only, for a missing and an existing branch", async () => {
+    const missing = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      [`GET ${B}/git/commits/${BASE}`]: { json: { tree: { sha: "tree0" } } },
+    });
+    await expect(new GithubForge({ credentials, fetch: missing.fn })
+      .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor))
+      .resolves.toEqual({ parentSha: BASE, branchExists: false });
+    expect(writes(missing.calls)).toEqual([]);
+
+    const behind = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "behind" } },
+    });
+    await expect(new GithubForge({ credentials, fetch: behind.fn })
+      .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor))
+      .resolves.toEqual({ parentSha: BASE, branchExists: true });
+    expect(writes(behind.calls)).toEqual([]);
+  });
+
+  it("encodes the branch into one path unit in the commitBase ref read", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/agent%2Fx`]: { json: { object: { sha: BASE } } },
+    });
+    await new GithubForge({ credentials, fetch: fn })
+      .commitBase(ref, { branch: "agent/x", baseSha: BASE }, actor);
+    expect(calls.map((c) => c.url)).toEqual([`${B}/git/ref/heads/agent%2Fx`]);
   });
 });
 

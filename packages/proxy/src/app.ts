@@ -167,6 +167,14 @@ export function createProxyApp(deps: ProxyDeps): Hono {
   const isBranch = (v: unknown): v is string =>
     isStr(v) && !v.includes("..") && !/[\\\u0000-\u001f\u007f]/.test(v) &&
     v.split("/").every((s) => s.length > 0 && s !== ".");
+  // A pinned commit base (#137) reaches upstream URL paths (compare, commit
+  // reads), so it must be exactly a full lowercase hex commit SHA: no ref
+  // names, separators, dot segments or escapes. GitLab's start_sha also
+  // demands the full 40 characters.
+  const isSha = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+  const optSha = (v: unknown): boolean => v === undefined || isSha(v);
+  const baseOf = (b: Record<string, unknown>) =>
+    (isSha(b.baseSha) ? { baseSha: b.baseSha } : {});
   const isFiles = (v: unknown): v is { path: string; content: string }[] =>
     Array.isArray(v) && v.length > 0 &&
     v.every((f) => isStr((f as { path?: unknown }).path) &&
@@ -190,7 +198,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     if (g instanceof Response) return g;
     const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
     if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch)
-      || !isStr(b.message) || !isFiles(b.files)) {
+      || !isStr(b.message) || !isFiles(b.files) || !optSha(b.baseSha)) {
       return c.json({ error: "invalid_request" }, 400);
     }
     const op: ForgeOp = { service: g.service, kind: "commit", owner: b.owner, repo: b.repo };
@@ -200,6 +208,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       {
         branch: b.branch as string, message: b.message as string,
         files: b.files as { path: string; content: string }[],
+        ...baseOf(b),
       },
       g.actor,
     ), async (r) => ({
@@ -241,7 +250,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     if (g instanceof Response) return g;
     const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
     if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch)
-      || !isStr(b.message) || !isChanges(b.changes)) {
+      || !isStr(b.message) || !isChanges(b.changes) || !optSha(b.baseSha)) {
       return c.json({ error: "invalid_request" }, 400);
     }
     const op: ForgeOp = { service: g.service, kind: "commit", owner: b.owner, repo: b.repo };
@@ -251,6 +260,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       {
         branch: b.branch as string, message: b.message as string,
         changes: b.changes as CommitChange[],
+        ...baseOf(b),
       },
       g.actor,
     ), async (r) => ({
@@ -262,6 +272,26 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       },
       ref: r.url,
     }));
+  });
+
+  // Read-only preflight for a commit with a pinned base (#137): the parent
+  // the commit would get, or the refusal it would raise. A client runs it
+  // BEFORE uploading any blob, so a refused delivery writes nothing at all.
+  // Pinned to the fork namespace like the commit itself (op.kind
+  // "commit_base", see policy.ts); no attestation, since nothing is written.
+  app.post("/forge/:service/commit-base", async (c) => {
+    const g = guard(c);
+    if (g instanceof Response) return g;
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch) || !isSha(b.baseSha)) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const op: ForgeOp = { service: g.service, kind: "commit_base", owner: b.owner, repo: b.repo };
+    return run(c, g, op, () => g.forge.commitBase(
+      { owner: b.owner as string, name: b.repo as string },
+      { branch: b.branch as string, baseSha: b.baseSha as string },
+      g.actor,
+    ));
   });
 
   app.post("/forge/:service/pr", async (c) => {

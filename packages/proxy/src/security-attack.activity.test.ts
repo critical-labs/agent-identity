@@ -51,6 +51,10 @@ class RealisticForge implements Forge {
     assertValidRefname(spec.branch);
     return { sha: "c1", url: "https://forge/c1" };
   }
+  async commitBase(_ref: RepoRef, spec: { branch: string; baseSha: string }, _actor: Author) {
+    assertValidRefname(spec.branch);
+    return { parentSha: spec.baseSha, branchExists: false };
+  }
   async openPullRequest() {
     return { number: 7, url: "https://forge/pr/7" };
   }

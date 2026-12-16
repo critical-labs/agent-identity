@@ -7,7 +7,7 @@ export interface ForgeOp {
   service: string;
   kind:
     | "repo" | "commit" | "blob" | "pr" | "pr_update" | "comment"
-    | "issue" | "issue_update" | "provision" | "fork" | "sync";
+    | "issue" | "issue_update" | "provision" | "fork" | "sync" | "commit_base";
   owner: string;
   repo: string;
 }
@@ -56,7 +56,12 @@ export function forkNamespacePolicy(config: ForkPolicyConfig = {}): Policy {
     // by construction. Containment for issues is the forge credential's own
     // scope plus the adapters' author gate on updates (an identity can only
     // edit an issue its own account opened).
-    if (op.kind !== "commit" && op.kind !== "blob" && op.kind !== "sync") return { allow: true };
+    //
+    // commit_base (#137) is the read-only preflight of a commit with a pinned
+    // base. It is pinned like the commit it precedes, so it answers only for
+    // a target the commit itself could write to.
+    if (op.kind !== "commit" && op.kind !== "blob" && op.kind !== "sync"
+      && op.kind !== "commit_base") return { allow: true };
     if (op.service === "gitlab") {
       const expected = gitlabServiceAccountUsername(agent.agentId);
       return op.owner === expected ? { allow: true } : deny(expected, op.owner);
