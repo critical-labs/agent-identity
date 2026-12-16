@@ -31,5 +31,9 @@ export default defineConfig([
     entry: { cli: "src/cli.ts", server: "src/server.ts" },
     clean: false,
     banner: { js: "#!/usr/bin/env node" },
+    // ./server starts the MCP server on import and exports nothing, so its d.ts is
+    // `export {}`. Emitting it lets the exports map give ./server a types condition
+    // (#75); the CLI entry is a bin only and gets no d.ts.
+    dts: { entry: { server: "src/server.ts" } },
   },
 ]);
