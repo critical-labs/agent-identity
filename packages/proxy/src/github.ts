@@ -1,7 +1,7 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
-  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
-  RepoInfo, RepoRef, RepoVisibility, SyncResult,
+  FileMode, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
+  ModeChange, RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 import { canonicalCommitObject } from "./commit-object.js";
 import { appliedWarning, matchLabels } from "./issue-labels.js";
@@ -16,6 +16,10 @@ const MERGE_TYPES: ReadonlySet<string> = new Set(["fast-forward", "merge", "none
 function isMergeType(value: unknown): value is SyncResult["mergeType"] {
   return typeof value === "string" && MERGE_TYPES.has(value);
 }
+
+/** One tree entry before its mode is resolved: `content` (inline UTF-8) or
+ *  `sha` (a blob; null deletes the path), with the mode the caller gave. */
+type TreeEntry = { path: string; content?: string; sha?: string | null; mode?: FileMode };
 
 /** Upper bound on label-list pages read per issue write (100 per page). */
 const LABEL_PAGES = 10;
@@ -136,47 +140,130 @@ export class GithubForge implements Forge {
     return { defaultBranch: repo.default_branch, headSha: head.object.sha };
   }
 
-  /** Head sha of the branch, auto-creating it when missing (issue #93):
-   *  the ref is created from THIS repo's default-branch head — never the
-   *  source repo's — so a fresh fork needs no raw-PAT branch setup. Runs
-   *  only inside createCommit, which the proxy policy-gates before any call. */
-  private async resolveBranchHead(r: string, branch: string, agentId: string): Promise<string> {
+  /** Head sha of the branch WITHOUT creating it (#157): a missing branch
+   *  reads as the head of THIS repo's default branch, never the source
+   *  repo's, flagged `missing` so commitTree creates the ref (issue #93) only
+   *  after every refusal has had its chance. An empty repo (fresh fork still
+   *  importing) 404s here — the existing retryable not_found. */
+  private async peekBranchHead(
+    r: string, branch: string, agentId: string,
+  ): Promise<{ sha: string; missing: boolean }> {
     // Encoded so the branch stays ONE path unit: an unencoded branch would
     // let dot segments re-target the ref URLs outside `r` (fetch normalizes
     // them before the request leaves the process).
     const ref = `${r}/git/ref/heads/${encodeURIComponent(branch)}`;
     try {
       const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
-      return head.object.sha;
+      return { sha: head.object.sha, missing: false };
     } catch (err) {
       if (!(err instanceof ForgeError && err.kind === "not_found")) throw err;
     }
-    // An empty repo (fresh fork still importing) 404s here — the existing
-    // retryable not_found, not a new error class.
     const repo = await this.gh<{ default_branch: string }>("GET", r, agentId, undefined, true);
     const def = await this.gh<{ object: { sha: string } }>(
       "GET", `${r}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`, agentId, undefined, true);
+    return { sha: def.object.sha, missing: true };
+  }
+
+  /** Create the missing branch at `sha` and return the head to commit onto.
+   *  Runs only inside commitTree, which the proxy policy-gates before any call. */
+  private async createBranch(r: string, branch: string, sha: string, agentId: string): Promise<string> {
     try {
-      await this.gh("POST", `${r}/git/refs`, agentId,
-        { ref: `refs/heads/${branch}`, sha: def.object.sha }, true);
-      return def.object.sha;
+      await this.gh("POST", `${r}/git/refs`, agentId, { ref: `refs/heads/${branch}`, sha }, true);
+      return sha;
     } catch (err) {
       // The ref appeared between check and create — commit onto it as-is.
       if (err instanceof ForgeError && err.upstream === 422 && /already exists/i.test(err.message)) {
-        const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
+        const head = await this.gh<{ object: { sha: string } }>(
+          "GET", `${r}/git/ref/heads/${encodeURIComponent(branch)}`, agentId, undefined, true);
         return head.object.sha;
       }
       throw err;
     }
   }
 
+  /** The current tree entry (mode + type) of each path under `rootTree`, or
+   *  null for a path that does not exist (#157). Walks one directory level
+   *  at a time with non-recursive reads, each tree read once, so a large
+   *  repo never depends on a recursive listing GitHub may truncate. A
+   *  truncated level that lacks the name proves nothing, so it is refused
+   *  rather than read as "new" (which would silently default to 100644). */
+  private async currentEntries(
+    r: string, rootTree: string, paths: string[], agentId: string,
+  ): Promise<Map<string, { mode: string; type: string } | null>> {
+    type Listing = { truncated?: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+    const listings = new Map<string, Promise<Listing>>();
+    const list = (sha: string) => {
+      let l = listings.get(sha);
+      if (!l) {
+        l = this.gh<Listing>("GET", `${r}/git/trees/${encodeURIComponent(sha)}`, agentId, undefined, true);
+        listings.set(sha, l);
+      }
+      return l;
+    };
+    const out = new Map<string, { mode: string; type: string } | null>();
+    for (const path of paths) {
+      if (out.has(path)) continue;
+      const parts = path.split("/");
+      let treeSha = rootTree;
+      let found: { mode: string; type: string } | null = null;
+      for (let i = 0; i < parts.length; i++) {
+        const listing = await list(treeSha);
+        const e = listing.tree.find((t) => t.path === parts[i]);
+        if (!e) {
+          if (listing.truncated) {
+            throw new ForgeError("invalid",
+              `cannot determine the current mode of ${path}: github truncated the tree listing`, 422);
+          }
+          break;
+        }
+        if (i === parts.length - 1) { found = { mode: e.mode, type: e.type }; break; }
+        // A non-directory on the way down: the path cannot exist under it.
+        if (e.type !== "tree") break;
+        treeSha = e.sha;
+      }
+      out.set(path, found);
+    }
+    return out;
+  }
+
+  /** Resolve each add/modify's mode (#157): the mode given, else the path's
+   *  current mode, else 100644. A path that is currently anything but a
+   *  regular file (symlink, submodule, directory) is refused — the proxy
+   *  writes regular files only. Deletions keep their entry unchanged. */
+  private async withModes(
+    r: string, rootTree: string, entries: TreeEntry[], agentId: string,
+  ): Promise<{ entries: Record<string, unknown>[]; modeChanges: ModeChange[] }> {
+    const writes = entries.filter((e) => e.sha !== null);
+    const current = writes.length === 0
+      ? new Map<string, { mode: string; type: string } | null>()
+      : await this.currentEntries(r, rootTree, writes.map((e) => e.path), agentId);
+    const modeChanges: ModeChange[] = [];
+    const out = entries.map((e) => {
+      if (e.sha === null) return GithubForge.entry(e);
+      const cur = current.get(e.path) ?? null;
+      if (cur && cur.mode !== "100644" && cur.mode !== "100755") {
+        const what = cur.mode === "120000" ? "a symlink"
+          : cur.mode === "160000" ? "a submodule"
+          : cur.type === "tree" ? "a directory" : `mode ${cur.mode}`;
+        throw new ForgeError("invalid",
+          `${e.path} is ${what} on the branch; forge commits write regular files only`, 422);
+      }
+      const from = (cur?.mode ?? null) as FileMode | null;
+      const mode: FileMode = e.mode ?? from ?? "100644";
+      // A new path counts as 100644 before: only a new 100755 path is reported.
+      if (mode !== (from ?? "100644")) {
+        modeChanges.push({ path: e.path, from, to: mode });
+      }
+      return GithubForge.entry({ ...e, mode });
+    });
+    return { entries: out, modeChanges };
+  }
+
   /** One tree entry as the git-data API expects it. An add/modify sets
    *  either `content` (inline UTF-8) or `sha` (a pre-uploaded blob); a
    *  deletion sets `sha: null`, which removes the path from the base tree. */
-  private static entry(
-    e: { path: string; content?: string; sha?: string | null },
-  ): Record<string, unknown> {
-    return { mode: "100644", type: "blob", ...e };
+  private static entry(e: TreeEntry): Record<string, unknown> {
+    return { type: "blob", ...e, mode: e.mode ?? "100644" };
   }
 
   /** The single tree→commit→ref write path shared by createCommit (inline
@@ -186,7 +273,7 @@ export class GithubForge implements Forge {
    *  reached — no blob/tree/commit/ref write happens for a rejected target. */
   private async commitTree(
     r: string, branch: string, message: string,
-    entries: { path: string; content?: string; sha?: string | null }[],
+    entries: TreeEntry[],
     actor: Author,
   ): Promise<CommitResult> {
     // Resolve the signer FIRST: a partially-configured signer fails closed
@@ -195,12 +282,25 @@ export class GithubForge implements Forge {
     // move. When signing is off this returns undefined (unsigned, as before).
     const signer = await this.opts.credentials.resolveCommitSigner("github", actor.name);
 
-    const headSha = await this.resolveBranchHead(r, branch, actor.name);
-    const baseCommit = await this.gh<{ tree: { sha: string } }>(
-      "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true);
+    // Reads only until every mode is resolved (#157): a refused path must
+    // not leave a new branch behind.
+    const peek = await this.peekBranchHead(r, branch, actor.name);
+    const treeOf = async (sha: string) => (await this.gh<{ tree: { sha: string } }>(
+      "GET", `${r}/git/commits/${sha}`, actor.name, undefined, true)).tree.sha;
+    let baseTree = await treeOf(peek.sha);
+    let resolved = await this.withModes(r, baseTree, entries, actor.name);
+    let headSha = peek.sha;
+    if (peek.missing) {
+      headSha = await this.createBranch(r, branch, peek.sha, actor.name);
+      // Raced: the branch appeared at another head; resolve against that one.
+      if (headSha !== peek.sha) {
+        baseTree = await treeOf(headSha);
+        resolved = await this.withModes(r, baseTree, entries, actor.name);
+      }
+    }
     const tree = await this.gh<{ sha: string }>("POST", `${r}/git/trees`, actor.name, {
-      base_tree: baseCommit.tree.sha,
-      tree: entries.map((e) => GithubForge.entry(e)),
+      base_tree: baseTree,
+      tree: resolved.entries,
     }, true);
     const parents = [headSha];
     const author: Author = { name: actor.name, email: actor.email };
@@ -234,13 +334,13 @@ export class GithubForge implements Forge {
       "POST", `${r}/git/commits`, actor.name, body, true);
     await this.gh("PATCH", `${r}/git/refs/heads/${encodeURIComponent(branch)}`, actor.name,
       { sha: commit.sha, force: false }, true);
-    return { sha: commit.sha, url: commit.html_url };
+    return { sha: commit.sha, url: commit.html_url, modeChanges: resolved.modeChanges };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
     const r = this.repoPath(ref);
     return this.commitTree(r, spec.branch, spec.message,
-      spec.files.map((f) => ({ path: f.path, content: f.content })), actor);
+      spec.files.map((f) => ({ path: f.path, content: f.content, mode: f.mode })), actor);
   }
 
   async putBlob(ref: RepoRef, spec: BlobSpec, actor: Author): Promise<BlobResult> {
@@ -258,8 +358,8 @@ export class GithubForge implements Forge {
     const r = this.repoPath(ref);
     const entries = spec.changes.map((c) => {
       if ("deleted" in c) return { path: c.path, sha: null };
-      if ("blobSha" in c) return { path: c.path, sha: c.blobSha };
-      return { path: c.path, content: c.content };
+      if ("blobSha" in c) return { path: c.path, sha: c.blobSha, mode: c.mode };
+      return { path: c.path, content: c.content, mode: c.mode };
     });
     return this.commitTree(r, spec.branch, spec.message, entries, actor);
   }
