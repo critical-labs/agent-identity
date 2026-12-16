@@ -4,9 +4,9 @@
 // absolute specifier, or a `/// <reference path>`, means the bundling failed and
 // consumers get a broken import (#75).
 //
-// Imports and reference directives are listed by TypeScript's own pre-processor
-// (ts.preProcessFile), which reads the whole text the way the compiler does:
-// across line breaks, and never inside comments or ordinary strings.
+// Specifiers are read from TypeScript's own parse of the whole file, so a
+// specifier on the line after `from` counts, and comments and ordinary strings
+// never do.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -18,35 +18,53 @@ const PRIVATE = "@agent-identity/";
 // Relative ("./x", "../x", ".", ".."), absolute ("/x", "C:\x", "C:/x") or a URL ("file:").
 const LOCAL = /^(?:\.\.?(?:[/\\]|$)|[/\\]|[A-Za-z]:[/\\]|file:)/;
 
-const lineOf = (text, pos) => text.slice(0, pos).split("\n").length;
+/** Every module specifier in the file, with its position: import and export
+ *  declarations (namespace re-exports included), import-equals, import types,
+ *  dynamic import() and require() calls, string-named module declarations,
+ *  and the `reference path` / `reference types` directives. */
+function specifiers(sf) {
+  const out = [];
+  const lit = (node, kind) => {
+    if (node && ts.isStringLiteralLike(node)) out.push({ kind, name: node.text, pos: node.getStart(sf) });
+  };
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) lit(node.moduleSpecifier, "module");
+    else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      lit(node.moduleReference.expression, "module");
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) lit(node.argument.literal, "module");
+    else if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) lit(node.name, "module");
+    else if (ts.isCallExpression(node)
+      && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+        || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+      lit(node.arguments[0], "module");
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  for (const r of sf.referencedFiles) out.push({ kind: "path", name: r.fileName, pos: r.pos });
+  for (const r of sf.typeReferenceDirectives) out.push({ kind: "types", name: r.fileName, pos: r.pos });
+  return out.sort((x, y) => x.pos - y.pos);
+}
 
 /** Problems in one d.ts file's text; empty array = self-contained. */
 export function dtsViolations(text, filename) {
+  const sf = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true);
+  const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
   const v = [];
-  const at = (pos, what) => v.push(`${filename}:${lineOf(text, pos)}: ${what}`);
-  const info = ts.preProcessFile(text, true, true);
-  for (const f of info.referencedFiles) {
-    at(f.pos, `/// <reference path="${f.fileName}"> points at a file outside the bundled d.ts`);
-  }
-  for (const f of [...info.typeReferenceDirectives, ...info.importedFiles]) {
-    if (f.fileName.startsWith(PRIVATE)) {
-      at(f.pos, `"${f.fileName}" is a private workspace package`);
-    } else if (LOCAL.test(f.fileName)) {
-      at(f.pos, `"${f.fileName}" points at a file outside the bundled d.ts`);
-    }
-  }
-  // `declare module "x"` in a file with no import or export is ambient, and the
-  // pre-processor lists its name without a position.
-  for (const name of info.ambientExternalModules ?? []) {
-    if (name.startsWith(PRIVATE) || LOCAL.test(name)) {
-      const pos = Math.max(0, text.search(new RegExp(`declare\\s+module\\s+["']${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']`)));
-      at(pos, `"${name}" points at a file outside the bundled d.ts`);
+  const at = (pos, what) => v.push(`${filename}:${lineOf(pos)}: ${what}`);
+  for (const s of specifiers(sf)) {
+    if (s.kind === "path") {
+      at(s.pos, `/// <reference path="${s.name}"> points at a file outside the bundled d.ts`);
+    } else if (s.name.startsWith(PRIVATE)) {
+      at(s.pos, `"${s.name}" is a private workspace package`);
+    } else if (LOCAL.test(s.name)) {
+      at(s.pos, `"${s.name}" points at a file outside the bundled d.ts`);
     }
   }
   // Belt and braces for #38: the package name anywhere, comments included.
   let i = text.indexOf(PRIVATE);
   while (i !== -1) {
-    if (!v.some((line) => line.startsWith(`${filename}:${lineOf(text, i)}:`))) {
+    if (!v.some((line) => line.startsWith(`${filename}:${lineOf(i)}:`))) {
       at(i, `mentions the private workspace scope ${PRIVATE}`);
     }
     i = text.indexOf(PRIVATE, i + PRIVATE.length);
@@ -83,18 +101,20 @@ export function checkDist(distDir) {
   return problems;
 }
 
-function main() {
-  const problems = checkDist(fileURLToPath(new URL("./dist", import.meta.url)));
+/** The prepack check: prints the result for `distDir` and returns the exit code. */
+export function main(distDir = fileURLToPath(new URL("./dist", import.meta.url))) {
+  const problems = checkDist(distDir);
   if (problems.length > 0) {
     console.error("check-dts: the published d.ts files are not self-contained:");
     for (const p of problems) console.error(`  ${p}`);
     console.error("check-dts: enable dts resolution in tsup.config.ts so types are inlined.");
-    process.exit(1);
+    return 1;
   }
   console.log("check-dts: every dist/*.d.ts is self-contained.");
+  return 0;
 }
 
-// Run the CLI only when executed directly, so the pure functions stay importable.
+// Run the CLI only when executed directly, so the functions stay importable.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main();
+  process.exitCode = main();
 }

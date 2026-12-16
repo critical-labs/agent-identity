@@ -1,10 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // The checker is a plain .mjs so prepack can run it with node alone. Its test lives
 // here because vitest's default exclude (**/dist/**) skips everything under packages/dist.
-import { checkDist, dtsViolations, hasDeclarations } from "../../packages/dist/check-dts.mjs";
+import { checkDist, dtsViolations, hasDeclarations, main } from "../../packages/dist/check-dts.mjs";
 
 const F = "dist/index.d.ts";
 
@@ -19,6 +19,9 @@ describe("check-dts dtsViolations", () => {
       "export { A };",
       "/** see ./docs; export * from \"./in-a-comment\" */",
       'declare const path: "./not-a-specifier";',
+      "declare const tpl: `import x from \"./in-a-template\"`;",
+      'declare function require(x: "./r"): void;',
+      'declare module "zod" {}',
     ].join("\n");
     expect(dtsViolations(text, F)).toEqual([]);
     expect(dtsViolations("\nexport {  }\n", "dist/server.d.ts")).toEqual([]);
@@ -54,6 +57,15 @@ describe("check-dts dtsViolations", () => {
     ['/// <reference path="globals.d.ts" />', 1],
     ['/// <reference path="sub/x.d.ts" />', 1],
     ['/// <reference types="./local" />', 1],
+    ['export * as ns from "./ns";', 1],
+    ['export * as default from "./d";', 1],
+    ['export type * as N from "./tn";', 1],
+    ['export type * from "./tt";', 1],
+    ['import type D, * as N from "./tm";', 1],
+    ['export import y = require("./ey");', 1],
+    ['require("./cjs");', 1],
+    ['import("./dyn");', 1],
+    ["type T = typeof import(`./tpl`);", 1],
     ['export * from "/abs/path";', 1],
     ["export * from 'file:///x';", 1],
     ['export * from "C:\\\\x";', 1],
@@ -106,5 +118,21 @@ describe("check-dts checkDist (what prepack runs)", () => {
       .toEqual(['dist/chunk-1.d.mts:1: "../src/a" points at a file outside the bundled d.ts']);
     expect(checkDist(dist({ ...GOOD, "index.d.ts": "export {}\n" })))
       .toEqual(["dist/index.d.ts contains no real declarations"]);
+  });
+
+  it("main() prints the problems and returns 1 for a bad server.d.ts, 0 for a good build", () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(main(dist({ ...GOOD, "server.d.ts": 'export * as ns from "./ns";\n' }))).toBe(1);
+      expect(err.mock.calls.flat().join("\n"))
+        .toContain('dist/server.d.ts:1: "./ns" points at a file outside the bundled d.ts');
+      rmSync(dir, { recursive: true, force: true });
+      expect(main(dist(GOOD))).toBe(0);
+      expect(log).toHaveBeenCalledWith("check-dts: every dist/*.d.ts is self-contained.");
+    } finally {
+      err.mockRestore();
+      log.mockRestore();
+    }
   });
 });
