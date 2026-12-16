@@ -242,7 +242,16 @@ export async function processRecord(record: SESEventRecord, deps: IngestDeps): P
   }
 
   const rawS3Key = `raw/${mail.messageId}`;
-  const ctx: DeliveryContext = { messageId: mail.messageId, timestamp: mail.timestamp, rawS3Key, auth };
+  // #2: putEmail refuses an unparseable timestamp, and a record that throws is
+  // skipped, not retried. SES always sends ISO-8601, but if one ever fails to
+  // parse, store the mail at its arrival time rather than lose it.
+  let timestamp = mail.timestamp;
+  if (!Number.isFinite(Date.parse(timestamp))) {
+    timestamp = new Date().toISOString();
+    console.error("ingest: unparseable SES timestamp; using the arrival time",
+      { messageId: mail.messageId, timestamp: mail.timestamp });
+  }
+  const ctx: DeliveryContext = { messageId: mail.messageId, timestamp, rawS3Key, auth };
   let parsed: ParsedEmail | undefined;
   const ensureParsed = async (): Promise<ParsedEmail> => {
     if (!parsed) {

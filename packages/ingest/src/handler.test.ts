@@ -538,3 +538,36 @@ describe("outbound reply correlation", () => {
     expect(stored.unsolicited).toBe(true);
   });
 });
+
+// #2: putEmail refuses an unparseable receivedAt, and a record that throws is
+// logged and skipped, never retried. So ingest must not hand it one: a mail
+// whose SES timestamp does not parse is stored at its arrival time instead.
+describe("an unparseable SES timestamp (#2)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("stores the mail and its attested event at the arrival time instead of losing it", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-16T12:00:00.000Z"), toFake: ["Date"] });
+    const putEvent = vi.fn(async (_event: ActivityEvent) => "id");
+    const deps: IngestDeps = { ...makeDeps(), activity: { putEvent } };
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const timestamp of ["not a date", ""]) {
+      const rec = sesRecord({ dmarcVerdict: { status: "PASS" } });
+      (rec.ses.mail as { timestamp: string }).timestamp = timestamp;
+      await processRecord(rec as never, deps);
+    }
+    expect(deps.emails.putEmail).toHaveBeenCalledTimes(2);
+    for (const [, email] of (deps.emails.putEmail as ReturnType<typeof vi.fn>).mock.calls) {
+      expect((email as { receivedAt: string }).receivedAt).toBe("2026-12-16T12:00:00.000Z");
+    }
+    expect(putEvent.mock.calls.map(([e]) => e.ts)).toEqual(["2026-12-16T12:00:00.000Z", "2026-12-16T12:00:00.000Z"]);
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("timestamp"), expect.anything());
+    err.mockRestore();
+  });
+
+  it("keeps a valid SES timestamp exactly as sent", async () => {
+    const deps = makeDeps();
+    await processRecord(sesRecord() as never, deps);
+    expect(deps.emails.putEmail).toHaveBeenCalledWith("482913",
+      expect.objectContaining({ receivedAt: "2026-07-04T10:00:00.000Z" }));
+  });
+});

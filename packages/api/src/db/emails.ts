@@ -41,9 +41,11 @@ export class EmailsRepo {
   ) {}
 
   async putEmail(agentId: string, email: NewEmail): Promise<string> {
-    const id = deterministicUlid(Date.parse(email.receivedAt), email.messageId);
-    const expiresAt =
-      Math.floor(Date.parse(email.receivedAt) / 1000) + this.retentionDays * 24 * 3600;
+    // #2: NaN would corrupt both the ULID time prefix and the TTL.
+    const receivedMs = Date.parse(email.receivedAt);
+    if (!Number.isFinite(receivedMs)) throw new Error(`putEmail: malformed receivedAt "${email.receivedAt}"`);
+    const id = deterministicUlid(receivedMs, email.messageId);
+    const expiresAt = Math.floor(receivedMs / 1000) + this.retentionDays * 24 * 3600;
     await this.ddb.send(new PutCommand({
       TableName: this.table,
       Item: { PK: `MAILBOX#${agentId}`, SK: `EMAIL#${id}`, expiresAt, ...email },
@@ -69,7 +71,11 @@ export class EmailsRepo {
       : "PK = :pk AND begins_with(SK, :pfx)";
     const values: Record<string, string> = { ":pk": `MAILBOX#${agentId}` };
     if (opts.since) {
-      values[":sk"] = `EMAIL#${encodeTime(Date.parse(opts.since))}`;
+      // Same NaN pitfall (#2): an unparseable since is a bad request, refused
+      // like a bad cursor rather than queried as a garbage key.
+      const sinceMs = Date.parse(opts.since);
+      if (!Number.isFinite(sinceMs)) throw new InvalidCursorError("malformed since");
+      values[":sk"] = `EMAIL#${encodeTime(sinceMs)}`;
       values[":end"] = "EMAIL$";
     } else {
       values[":pfx"] = "EMAIL#";
