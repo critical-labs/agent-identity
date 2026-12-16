@@ -71,13 +71,25 @@ export function repoMatchesAllowlist(candidate: unknown, allowlist: readonly str
 
 const FORGE_ORIGINS = new Set(["https://github.com", "https://gitlab.com"]);
 
+// One path segment of a public ref: what forge URLs use, nothing encoded.
+const REF_SEGMENT_RE = /^[A-Za-z0-9._~@+-]{1,100}$/;
+// A plain in-page anchor (#issuecomment-123, #note_9).
+const REF_FRAGMENT_RE = /^#[A-Za-z0-9_-]{1,64}$/;
+const REF_MAX = 400;
+
 /** A ref survives only when it parses as a URL with EXACTLY a forge origin
  *  (https, canonical host, default port) AND its path sits at or under the
  *  event's own allowlisted repo at a segment boundary. Everything else —
  *  lookalike hosts, other repos on the real host, path suffix tricks,
- *  non-URLs — drops the ref while keeping the event. */
+ *  non-URLs — drops the ref while keeping the event. The ref is REBUILT
+ *  (#102) from the origin, the path's validated segments and a plain
+ *  fragment: userinfo and query never ride along, and a path with an
+ *  encoded, empty or dot segment is dropped rather than normalised. */
 function publicRef(ref: string | undefined, repo: string): string | undefined {
-  if (typeof ref !== "string") return undefined;
+  if (typeof ref !== "string" || ref.length > REF_MAX) return undefined;
+  // Checked on the raw text: the URL parser would resolve %2e%2e and ".."
+  // segments and hide them.
+  if (/[%\\]/.test(ref) || /\/\.{1,2}(?:[/?#]|$)/.test(ref)) return undefined;
   let url: URL;
   try {
     url = new URL(ref);
@@ -85,9 +97,52 @@ function publicRef(ref: string | undefined, repo: string): string | undefined {
     return undefined;
   }
   if (!FORGE_ORIGINS.has(url.origin)) return undefined;
-  const path = url.pathname.toLowerCase();
+  const segments = url.pathname.split("/").slice(1);
+  if (!segments.every((seg) => REF_SEGMENT_RE.test(seg))) return undefined;
+  const path = `/${segments.join("/")}`;
   const prefix = `/${repo.toLowerCase()}`;
-  return path === prefix || path.startsWith(`${prefix}/`) ? ref : undefined;
+  const lower = path.toLowerCase();
+  if (lower !== prefix && !lower.startsWith(`${prefix}/`)) return undefined;
+  const fragment = REF_FRAGMENT_RE.test(url.hash) ? url.hash : "";
+  return `${url.origin}${path}${fragment}`;
+}
+
+// ---- validated parts (#102) -----------------------------------------------
+
+// Each public detail field is copied only when its value has the shape the
+// proxy writes; anything else (an older event, an odd stored value) is
+// dropped, and the event stays with what remains.
+const BRANCH_RE = /^[A-Za-z0-9._/+@-]{1,200}$/;
+const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
+const FIELD_CHECKS: Record<string, (v: unknown) => boolean> = {
+  service: (v) => v === "github" || v === "gitlab",
+  branch: (v) => typeof v === "string" && BRANCH_RE.test(v) && !v.includes(".."),
+  // A commit id: letters and digits only (hex in practice), bounded.
+  sha: (v) => typeof v === "string" && /^[0-9a-z]{1,64}$/i.test(v),
+  number: isCount,
+  issue: isCount,
+  mergeType: (v) => v === "fast-forward" || v === "merge" || v === "none",
+};
+
+/** The public summary, built only from validated parts: the stored summary
+ *  is never shown (#102). A missing part gives a generic wording, so an
+ *  older event keeps its place in the feed. `repo`, `source` and `fork`
+ *  passed the allowlist already. */
+function publicSummary(type: string, d: Record<string, unknown>): string {
+  const n = d.number as number | undefined;
+  const branch = d.branch as string | undefined;
+  switch (type) {
+    case "forge_commit": return `committed to ${d.repo}${branch ? `@${branch}` : ""}`;
+    case "forge_pr": return n ? `opened PR #${n} on ${d.repo}` : `opened a PR on ${d.repo}`;
+    case "forge_pr_update": return n ? `updated PR #${n} on ${d.repo}` : `updated a PR on ${d.repo}`;
+    case "forge_comment": return d.issue ? `commented on ${d.repo}#${d.issue}` : `commented on ${d.repo}`;
+    case "forge_issue": return n ? `opened issue #${n} on ${d.repo}` : `opened an issue on ${d.repo}`;
+    case "forge_issue_update": return n ? `updated issue #${n} on ${d.repo}` : `updated an issue on ${d.repo}`;
+    case "forge_fork": return `forked ${d.source} to ${d.fork}`;
+    case "forge_sync":
+      return `synced ${d.fork}${branch ? `@${branch}` : ""} from upstream${d.mergeType ? ` (${d.mergeType})` : ""}`;
+    default: return "forge activity";
+  }
 }
 
 // ---- event projection ------------------------------------------------------
@@ -103,8 +158,8 @@ const FORGE_RULES: Record<string, { repoFields: string[]; detailFields: string[]
   forge_comment: { repoFields: ["repo"], detailFields: ["service", "repo", "issue"] },
   // An issue (#144) is shown by repo and number only: its title, body,
   // labels, state, and which fields an update changed all stay private —
-  // `fields` is detail the projection drops, and the proxy keeps it out of
-  // the forge_issue_update summary (which is projected verbatim).
+  // `fields` is detail the projection drops, and the public summary is
+  // rebuilt from the public detail (#102), never the stored one.
   forge_issue: { repoFields: ["repo"], detailFields: ["service", "repo", "number"] },
   forge_issue_update: { repoFields: ["repo"], detailFields: ["service", "repo", "number"] },
   forge_fork: { repoFields: ["source", "fork"], detailFields: ["service", "source", "fork"] },
@@ -154,8 +209,14 @@ export function projectPublicEvent(
     if (detail.visibility !== "public") return undefined;
     const repos = rule.repoFields.map((f) => detail[f]);
     if (!repos.every((r) => repoMatchesAllowlist(r, allowlist))) return undefined;
-    const publicDetail = Object.fromEntries(
-      rule.detailFields.flatMap((f) => (detail[f] !== undefined ? [[f, detail[f]]] : [])),
+    // Repo-shaped fields passed the allowlist above; every other field must
+    // pass its shape check or is left out.
+    const publicDetail: NonNullable<ActivityEvent["detail"]> = Object.fromEntries(
+      rule.detailFields.flatMap((f) => {
+        const v = detail[f];
+        const ok = rule.repoFields.includes(f) || (FIELD_CHECKS[f]?.(v) ?? false);
+        return v !== undefined && ok ? [[f, v]] : [];
+      }),
     );
     // The ref is re-validated against the event's OWN repo; forge_fork
     // events never carry a ref in the public tier.
@@ -163,7 +224,7 @@ export function projectPublicEvent(
     const ref = repo !== undefined ? publicRef(e.ref, repo) : undefined;
     return {
       agentId: e.agentId, ts: e.ts, class: "attested", type: e.type,
-      summary: e.summary, detail: publicDetail,
+      summary: publicSummary(e.type, publicDetail), detail: publicDetail,
       ...(ref !== undefined ? { ref } : {}),
     };
   }

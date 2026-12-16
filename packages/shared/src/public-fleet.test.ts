@@ -418,3 +418,95 @@ describe("publicView — roster", () => {
     expect(view.agents[0]).not.toHaveProperty("status");
   });
 });
+
+describe("publicView — summary and ref rebuilt from validated parts (#102)", () => {
+  const pub = (type: ActivityEvent["type"], detail: Record<string, unknown>, over: Partial<ActivityEvent> = {}) =>
+    ev({ type, summary: "STORED TEXT (title,body) secret-ish", detail: { ...detail, visibility: "public" }, ...over });
+  const one = (e: ActivityEvent) => {
+    const events = publicView([e], [], ALLOW).events;
+    expect(events).toHaveLength(1);
+    return events[0]!;
+  };
+  const R = "critical-labs/core";
+
+  it("each forge type gets the summary the proxy writes today, never the stored text", () => {
+    const cases: [ActivityEvent["type"], Record<string, unknown>, string][] = [
+      ["forge_commit", { service: "github", repo: R, branch: "agent/x", sha: "abc1234" }, `committed to ${R}@agent/x`],
+      ["forge_pr", { service: "github", repo: R, number: 7 }, `opened PR #7 on ${R}`],
+      ["forge_pr_update", { service: "github", repo: R, number: 7, fields: "title,body" }, `updated PR #7 on ${R}`],
+      ["forge_comment", { service: "github", repo: R, issue: 3 }, `commented on ${R}#3`],
+      ["forge_issue", { service: "github", repo: R, number: 21 }, `opened issue #21 on ${R}`],
+      ["forge_issue_update", { service: "github", repo: R, number: 21, fields: "title" }, `updated issue #21 on ${R}`],
+      ["forge_fork", { service: "github", source: R, fork: "critical-labs/core-fork" },
+        `forked ${R} to critical-labs/core-fork`],
+      ["forge_sync", { service: "github", fork: "critical-labs/core-fork", branch: "main", mergeType: "fast-forward" },
+        "synced critical-labs/core-fork@main from upstream (fast-forward)"],
+    ];
+    for (const [type, detail, summary] of cases) {
+      const shown = one(pub(type, detail));
+      expect(shown.summary, type).toBe(summary);
+      expect(JSON.stringify(shown), type).not.toMatch(/STORED|title,body|secret/);
+    }
+  });
+
+  it("an older event with missing or odd parts keeps its place with a generic summary", () => {
+    const odd = [undefined, null, "7", -1, 0, 1.5, Number.NaN, { n: 1 }, "x\ny", "x".repeat(300), "a b"];
+    const cases: [ActivityEvent["type"], string, Record<string, unknown>, string][] = [
+      ["forge_commit", "branch", { service: "github", repo: R, sha: "abc1234" }, `committed to ${R}`],
+      ["forge_pr", "number", { service: "github", repo: R }, `opened a PR on ${R}`],
+      ["forge_pr_update", "number", { service: "github", repo: R }, `updated a PR on ${R}`],
+      ["forge_comment", "issue", { service: "github", repo: R }, `commented on ${R}`],
+      ["forge_issue", "number", { service: "github", repo: R }, `opened an issue on ${R}`],
+      ["forge_issue_update", "number", { service: "github", repo: R }, `updated an issue on ${R}`],
+      ["forge_sync", "branch", { service: "github", fork: "critical-labs/core-fork", mergeType: "merge" },
+        "synced critical-labs/core-fork from upstream (merge)"],
+    ];
+    for (const [type, field, detail, summary] of cases) {
+      for (const bad of odd) {
+        // Strings that are valid branch names are not odd for a branch.
+        if (field === "branch" && bad === "7") continue;
+        const label = `${type} ${field}=${JSON.stringify(bad)}`;
+        const shown = one(pub(type, { ...detail, ...(bad === undefined ? {} : { [field]: bad }) }));
+        expect(shown.summary, label).toBe(summary);
+        expect(shown.detail, label).not.toHaveProperty(field);
+        expect(JSON.stringify(shown), label).not.toMatch(/STORED|\\n|xxxx/);
+      }
+    }
+  });
+
+  it("odd service, sha and mergeType values are dropped, the event stays", () => {
+    const c = one(pub("forge_commit", { service: "bitbucket", repo: R, branch: "main", sha: "not-a-sha" }));
+    expect(c.detail).toEqual({ repo: R, branch: "main" });
+    expect(c.summary).toBe(`committed to ${R}@main`);
+    const s = one(pub("forge_sync", { service: "github", fork: "critical-labs/core-fork", branch: "main", mergeType: "rebase; rm" }));
+    expect(s.summary).toBe("synced critical-labs/core-fork@main from upstream");
+    expect(s.detail).toEqual({ service: "github", fork: "critical-labs/core-fork", branch: "main" });
+  });
+
+  it("an event with no summary at all is still shown", () => {
+    const e = pub("forge_pr", { service: "github", repo: R, number: 2 });
+    delete (e as { summary?: string }).summary;
+    expect(one(e).summary).toBe(`opened PR #2 on ${R}`);
+  });
+
+  it("the ref is rebuilt: origin and path only, no userinfo or query; a plain fragment survives", () => {
+    const ref = (r: string) => one(pub("forge_comment", { service: "github", repo: R, issue: 3 }, { ref: r })).ref;
+    expect(ref(`https://github.com/${R}/issues/3#issuecomment-123`)).toBe(`https://github.com/${R}/issues/3#issuecomment-123`);
+    expect(ref(`https://user:pw@github.com/${R}/issues/3`)).toBe(`https://github.com/${R}/issues/3`);
+    expect(ref(`https://github.com/${R}/issues/3?token=abc`)).toBe(`https://github.com/${R}/issues/3`);
+    expect(ref(`https://GitHub.com:443/${R}/pull/1`)).toBe(`https://github.com/${R}/pull/1`);
+    expect(ref(`https://gitlab.com/${R}/-/merge_requests/4#note_9`)).toBe(`https://gitlab.com/${R}/-/merge_requests/4#note_9`);
+    // A fragment that is not a plain anchor is dropped; the link stays.
+    expect(ref(`https://github.com/${R}/issues/3#a b<c>`)).toBe(`https://github.com/${R}/issues/3`);
+  });
+
+  it("a ref with an encoded, empty or odd path segment is dropped, the event stays", () => {
+    for (const bad of [
+      `https://github.com/${R}/issues/%2e%2e/x`, `https://github.com/${R}//x`, `https://github.com/${R}/x/`,
+      `https://github.com/${R}/a%2Fb`, `https://github.com/${R}/<x>`, `https://github.com/${R}/${"y".repeat(300)}`,
+    ]) {
+      const shown = one(pub("forge_pr", { service: "github", repo: R, number: 1 }, { ref: bad }));
+      expect(shown, bad).not.toHaveProperty("ref");
+    }
+  });
+});
