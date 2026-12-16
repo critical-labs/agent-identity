@@ -10,8 +10,8 @@ describe("profile", () => {
     const p1 = loadOrCreateProfile("default", dir);
     const p2 = loadOrCreateProfile("default", dir);
     expect(p1.publicKeySpkiBase64).toBe(p2.publicKeySpkiBase64);
-    const mode = statSync(join(dir, "default.json")).mode & 0o777;
-    expect(mode).toBe(0o600);
+    expect(statSync(join(dir, "profiles", "default.json")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "keys", "profile.default.pem")).mode & 0o777).toBe(0o600);
   });
   it("different profiles get different keys", () => {
     const dir = mkdtempSync(join(tmpdir(), "aid-"));

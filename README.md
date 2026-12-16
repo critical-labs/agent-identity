@@ -69,11 +69,15 @@ Each MCP server process claims one identity from a machine-local pool at startup
 
 ```
 ~/.config/agent-identity/
-  pool/<agentId>.json   claimable profiles (keypair + address + optional github block)
-  claims/<agentId>.lock existence = claimed; contains {pid, claimedAt, host}
+  identities/<agentId>.json  claimable profiles: address, capabilities, optional github block (no key)
+  keys/<agentId>.pem         the identity's private key (0600, directory 0700)
+  claims/<agentId>.lock      existence = claimed; contains {pid, claimedAt, host}
+  pool/<agentId>.json        legacy layout (0.6.0 and older): profile AND key in one file
 ```
 
-Profiles outside `pool/` (e.g. `default.json`) are never claimed.
+Identities provisioned by this version are written to `identities/` and `keys/`; nothing an agent is likely to read holds a private key. Identities in the legacy `pool/` layout keep working, and are moved by an explicit migration that writes and verifies the key file before it removes the legacy file. A migrated identity has no `pool/` file, so a 0.6.0-or-older client on the same machine no longer sees it (it cannot claim an identity it could not sign with). Both layouts share `claims/<agentId>.lock`, so one identity is never held twice. Agents should never read the files in this directory: `identity_status` and `agent-identity pool status` answer what they need.
+
+Profiles outside the pool (e.g. `default`, now `profiles/default.json` plus `keys/profile.default.pem`) are never claimed.
 
 #### Requiring a GitHub-capable identity
 

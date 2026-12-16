@@ -50,7 +50,14 @@ export interface ClaimManagerOptions {
 }
 
 export interface IdentityStatus {
-  held: { name: string; agentId?: string; address?: string; capabilities: string[] } | null;
+  held: {
+    name: string; agentId?: string; address?: string; capabilities: string[];
+    /** The linked forge login (#159), so nobody has to open pool files for it. */
+    github?: string;
+  } | null;
+  /** This identity server process (#159): what agents otherwise dig out of
+   *  claim locks. Never key material. */
+  server: { pid: number; cwd: string };
   initError?: string;
   pool: PoolStatus;
 }
@@ -87,7 +94,7 @@ export class ClaimManager {
     }
     const starvation = `no free identity with capabilities [${require.join(",")}]. ` +
       `Onboard a new one (see README: GitHub onboarding) or free one up ` +
-      `(inspect ~/.config/agent-identity/claims/).`;
+      `(see identity_status or \`agent-identity pool status\`).`;
     if (!this.opts.fleetKey) {
       throw new NoIdentityError(require.length > 0
         ? starvation
@@ -210,8 +217,11 @@ export class ClaimManager {
             agentId: this.held.claim.profile.agentId,
             address: this.held.claim.profile.address,
             capabilities: capsOf(this.held.claim.profile),
+            ...(this.held.claim.profile.github
+              ? { github: this.held.claim.profile.github.username } : {}),
           }
         : null,
+      server: { pid: process.pid, cwd: process.cwd() },
       ...(this.initError ? { initError: this.initError } : {}),
       pool: poolStatus({ base: this.opts.base }),
     };

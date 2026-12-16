@@ -4,6 +4,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { hostname } from "node:os";
+import {
+  assertSlotName, loadSlot, migrateSlot, saveSlot, sweepTmp, updateSlot,
+  type MigrateStep, type Slot,
+} from "./key-store.js";
 import { defaultProfileDir } from "./profile.js";
 
 export interface GithubLink {
@@ -27,25 +31,49 @@ export interface PoolProfile extends Keypair {
   refusedCapabilities?: string[];
 }
 
+// Pool layout (#159). `pool/<id>.json` is the LEGACY layout, metadata and
+// private key in one file; it is the only layout 0.6.0 and older read. New
+// identities, and identities moved by migratePool, are split instead:
+// metadata in `identities/<id>.json`, the key in `keys/<id>.pem` (0600). A
+// split identity has no `pool/` file, so an older client never sees it,
+// rather than claiming it and failing to sign. Both layouts share
+// `claims/<id>.lock`, so one identity can never be held twice.
+const resolveBase = (base?: string): string => base ?? defaultProfileDir();
 export const poolDir = (base: string = defaultProfileDir()): string => join(base, "pool");
 export const claimsDir = (base: string = defaultProfileDir()): string => join(base, "claims");
+export const identitiesDir = (base: string = defaultProfileDir()): string => join(base, "identities");
+export const keysDir = (base: string = defaultProfileDir()): string => join(base, "keys");
 
-export function listPool(base?: string): Array<{ name: string; profile: PoolProfile }> {
-  let files: string[];
+function poolSlot(base: string | undefined, name: string): Slot {
+  assertSlotName(name);
+  return {
+    legacyPath: join(poolDir(base), `${name}.json`),
+    metaPath: join(identitiesDir(base), `${name}.json`),
+    keyPath: join(keysDir(base), `${name}.pem`),
+  };
+}
+
+const jsonStems = (dir: string): string[] => {
   try {
-    files = readdirSync(poolDir(base)).filter((f) => f.endsWith(".json"));
+    return readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -".json".length));
   } catch {
     return [];
   }
+};
+
+/** Every identity in either layout. Each profile's `privateKeyPem` is a
+ *  non-enumerable property (see key-store hideKey): signing code reads it,
+ *  but printing or serialising a listing does not show it, and a split
+ *  identity's key file is only opened when the key is actually used. */
+export function listPool(base?: string): Array<{ name: string; profile: PoolProfile }> {
+  const names = [...new Set([...jsonStems(poolDir(base)), ...jsonStems(identitiesDir(base))])].sort();
   const out: Array<{ name: string; profile: PoolProfile }> = [];
-  for (const f of files.sort()) {
+  for (const name of names) {
     try {
-      out.push({
-        name: f.slice(0, -".json".length),
-        profile: JSON.parse(readFileSync(join(poolDir(base), f), "utf8")) as PoolProfile,
-      });
+      const profile = loadSlot<PoolProfile>(poolSlot(base, name));
+      if (profile) out.push({ name, profile });
     } catch {
-      console.warn(`agent-identity: skipping corrupt pool profile ${f}`);
+      console.warn(`agent-identity: skipping corrupt pool profile ${name}`);
     }
   }
   return out;
@@ -59,39 +87,40 @@ export function hasCapabilities(profile: PoolProfile, require: string[]): boolea
     || (cap === "github" && profile.github !== undefined));
 }
 
+/** Save a pool identity. A new identity goes to the split layout (its key
+ *  must be on the record); an existing one is updated wherever it lives, and
+ *  a legacy file keeps its key. A record whose key is hidden or absent (a
+ *  spread of a listed profile) updates the metadata only. */
 export function savePoolProfile(
   profile: PoolProfile & { agentId: string }, base?: string,
 ): string {
-  mkdirSync(poolDir(base), { recursive: true });
-  writeFileSync(
-    join(poolDir(base), `${profile.agentId}.json`),
-    JSON.stringify(profile, null, 2),
-    { mode: 0o600 },
-  );
+  const record: Record<string, unknown> = { ...profile };
+  // Read through the property, so a profile that came from listPool (key
+  // hidden, non-enumerable) still carries its key when passed unspread.
+  const key = (profile as { privateKeyPem?: unknown }).privateKeyPem;
+  if (typeof key === "string") record.privateKeyPem = key;
+  saveSlot(resolveBase(base), poolSlot(base, profile.agentId), record);
   return profile.agentId;
 }
 
-export function linkGithub(agentId: string, link: GithubLink, base?: string): void {
-  const file = join(poolDir(base), `${agentId}.json`);
-  let profile: PoolProfile;
+function updatePoolMeta(
+  agentId: string, base: string | undefined, change: (meta: Record<string, unknown>) => Record<string, unknown>,
+): void {
+  let found: boolean;
   try {
-    profile = JSON.parse(readFileSync(file, "utf8")) as PoolProfile;
+    found = updateSlot(resolveBase(base), poolSlot(base, agentId), change);
   } catch {
-    throw new Error(`no pool profile named ${agentId} in ${poolDir(base)}`);
+    found = false;
   }
-  writeFileSync(file, JSON.stringify({ ...profile, github: link }, null, 2), { mode: 0o600 });
+  if (!found) throw new Error(`no pool profile named ${agentId} in ${poolDir(base)}`);
+}
+
+export function linkGithub(agentId: string, link: GithubLink, base?: string): void {
+  updatePoolMeta(agentId, base, (meta) => ({ ...meta, github: link }));
 }
 
 export function unlinkGithub(agentId: string, base?: string): void {
-  const file = join(poolDir(base), `${agentId}.json`);
-  let profile: PoolProfile;
-  try {
-    profile = JSON.parse(readFileSync(file, "utf8")) as PoolProfile;
-  } catch {
-    throw new Error(`no pool profile named ${agentId} in ${poolDir(base)}`);
-  }
-  const { github, ...rest } = profile;
-  writeFileSync(file, JSON.stringify(rest, null, 2), { mode: 0o600 });
+  updatePoolMeta(agentId, base, ({ github: _github, ...rest }) => rest);
 }
 
 export interface Claim {
@@ -213,4 +242,51 @@ export function poolStatus(
   const githubFree = freeProfiles.filter((p) => p.profile.github !== undefined).length;
   if (githubFree > 0) freeByCapability.github = githubFree;
   return { total: pool.length, free: freeProfiles.length, freeByCapability };
+}
+
+export interface PoolMigrationResult {
+  name: string;
+  /** migrated: now in the split layout. busy: held by a live process, left
+   *  alone (run again once it is free). conflict: left alone, see detail. */
+  status: "migrated" | "busy" | "conflict";
+  detail?: string;
+}
+
+/** Move every legacy `pool/<id>.json` to the split layout (#159). Explicit,
+ *  never automatic: a migrated identity disappears from the pool of any
+ *  0.6.0-or-older client on the same machine, which is safe (it cannot claim
+ *  an identity it cannot sign with) but should be the operator's decision.
+ *  Each identity is migrated while holding its claim lock, so an identity
+ *  in use is skipped and two migrators never move the same one. */
+export async function migratePool(opts: {
+  base?: string; pid?: number; isAlive?: (pid: number) => boolean;
+  onStep?: (name: string, step: MigrateStep) => void;
+} = {}): Promise<PoolMigrationResult[]> {
+  const { base, pid = process.pid, isAlive = defaultIsAlive, onStep } = opts;
+  sweepTmp(resolveBase(base), isAlive);
+  const results: PoolMigrationResult[] = [];
+  for (const name of jsonStems(poolDir(base)).sort()) {
+    let slot: Slot;
+    try {
+      slot = poolSlot(base, name);
+    } catch (err) {
+      results.push({ name, status: "conflict", detail: (err as Error).message });
+      continue;
+    }
+    if (!(await tryLock(base, name, pid, isAlive))) {
+      results.push({ name, status: "busy" });
+      continue;
+    }
+    try {
+      const outcome = migrateSlot(resolveBase(base), slot, onStep && ((step) => onStep(name, step)));
+      if (outcome.status === "migrated") results.push({ name, status: "migrated" });
+      else if (outcome.status === "conflict") results.push({ name, status: "conflict", detail: outcome.detail });
+      // "absent": another migrator finished it first — nothing to report.
+    } catch (err) {
+      results.push({ name, status: "conflict", detail: (err as Error).message });
+    } finally {
+      makeClaim(base, name, {} as PoolProfile).release();
+    }
+  }
+  return results;
 }
