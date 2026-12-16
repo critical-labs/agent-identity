@@ -14,6 +14,7 @@ export function encodeTime(ms: number): string {
 export function ulid(ms: number = Date.now()): string {
   const rand = randomBytes(16);
   let out = encodeTime(ms);
+  // 256 % 32 === 0, so a uniform byte mod 32 is still uniform: no modulo bias.
   for (let i = 0; i < 16; i++) out += B32[rand[i] % 32];
   return out;
 }
