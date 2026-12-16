@@ -213,6 +213,9 @@ describe("app", () => {
       items.set(key({ PK: `FLEET#${createHash("sha256").update("fk").digest("hex")}`, SK: "FLEET" }),
         { PK: "FLEET", SK: "FLEET" });
       let transactions = 0;
+      // Set to make the next transaction find its ADDR# key already taken by
+      // another identity, as when two keys draw the same random id.
+      let collide = false;
       const ddb = {
         async send(cmd: unknown) {
           await Promise.resolve(); // yield, so concurrent requests interleave
@@ -222,12 +225,32 @@ describe("app", () => {
           }
           if (cmd instanceof TransactWriteCommand) {
             transactions++;
-            const puts = (cmd.input.TransactItems ?? []).map((t) => t.Put!.Item as { PK: unknown; SK: unknown });
-            if (puts.some((it) => items.has(key(it)))) {
+            const puts = (cmd.input.TransactItems ?? []).map((t) => {
+              if (!t.Put) throw new Error("unsupported transaction item");
+              return t.Put;
+            });
+            // As DynamoDB: a Put is refused only when it carries a condition
+            // that fails, and one refusal cancels the whole transaction. A
+            // Put without a condition overwrites. Any other condition is
+            // unsupported, so the fake cannot drift from the repo silently.
+            if (collide) {
+              collide = false;
+              const addr = puts.find((put) => String(put.Item?.PK).startsWith("ADDR#"))!.Item!;
+              items.set(key(addr as { PK: unknown; SK: unknown }), { ...addr, fingerprint: "someone-else" });
+            }
+            const refused = puts.some((put) => {
+              const item = put.Item as { PK: unknown; SK: unknown };
+              if (put.ConditionExpression === undefined) return false;
+              if (put.ConditionExpression !== "attribute_not_exists(PK)") {
+                throw new Error(`unsupported condition ${put.ConditionExpression}`);
+              }
+              return items.has(key(item));
+            });
+            if (refused) {
               throw Object.assign(new Error("conditional check failed"),
                 { name: "TransactionCanceledException" });
             }
-            for (const it of puts) items.set(key(it), it);
+            for (const put of puts) items.set(key(put.Item as { PK: unknown; SK: unknown }), put.Item!);
             return {};
           }
           throw new Error(`unexpected command ${(cmd as object).constructor.name}`);
@@ -235,7 +258,10 @@ describe("app", () => {
       };
       const deps = makeDeps({ autoCapabilities: ["github"] });
       deps.agents = new AgentsRepo(ddb as never, "tbl", "agents.example.com");
-      return { deps, transactions: () => transactions };
+      return {
+        deps, transactions: () => transactions, items,
+        collideNextAddress: () => { collide = true; },
+      };
     }
 
     async function registerOnce(app: ReturnType<typeof createApp>) {
@@ -267,6 +293,23 @@ describe("app", () => {
       // Both passed the pre-check, so both tried to write; one transaction lost.
       expect(transactions()).toBe(2);
       expect(deps.activity.putEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("never takes over an address another identity holds: it retries with a new id", async () => {
+      const { deps, transactions, items, collideNextAddress } = realRepoDeps();
+      const app = createApp(deps);
+      collideNextAddress();
+      const first = await registerOnce(app);
+      const second = await registerOnce(app);
+      expect(first.status).toBe(200);
+      expect(second.body).toEqual(first.body);
+      expect(transactions()).toBe(2);
+      // The other identity keeps its address; ours points at our key.
+      const taken = [...items.values()].filter((it) => it.fingerprint === "someone-else");
+      expect(taken).toHaveLength(1);
+      expect(taken[0]!.PK).not.toBe(`ADDR#${String(first.body.agentId)}`);
+      const ours = items.get(`ADDR#${String(first.body.agentId)}|ADDR`)?.fingerprint;
+      expect(items.get(`AGENT#${String(ours)}|AGENT`)?.agentId).toBe(first.body.agentId);
     });
   });
 
