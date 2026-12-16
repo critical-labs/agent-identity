@@ -51,22 +51,42 @@ function ensureDir(dir: string, privateDir = false): void {
   if (privateDir) chmodSync(dir, 0o700);
 }
 
+/** Write every byte of `buf` to `fd`. `writeSync` does ONE write(2), which
+ *  may write fewer bytes than asked (a nearly full disk) and still succeed,
+ *  so loop on the count it returns; no progress at all is an error. */
+function writeAll(fd: number, buf: Buffer): void {
+  let off = 0;
+  while (off < buf.length) {
+    const n = writeSync(fd, buf, off, buf.length - off);
+    if (!(n > 0)) throw new Error(`short write: ${off} of ${buf.length} bytes written`);
+    off += n;
+  }
+}
+
 /** Write `data` to `target` so a reader sees the old file or the complete
  *  new one, never a torn one: temp file (0600, exclusive create) in tmp/,
- *  fsync, rename over the target, fsync the directory. */
+ *  every byte written, fsync, read back and compared, and only then rename
+ *  over the target and fsync the directory. On ANY failure before the
+ *  rename the temp file is removed and the target is untouched. */
 export function atomicWrite(base: string, target: string, data: string, privateDir = false): void {
   const tmp = tmpDirOf(base);
   ensureDir(tmp, true);
   ensureDir(dirname(target), privateDir);
   const tmpFile = join(tmp, `${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const buf = Buffer.from(data, "utf8");
   const fd = openSync(tmpFile, "wx", 0o600);
   try {
-    writeSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
+    try {
+      writeAll(fd, buf);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    // The file may hold the only copy of a key: what is installed must be
+    // exactly what was meant, so read it back before it replaces anything.
+    if (!readFileSync(tmpFile).equals(buf)) {
+      throw new Error(`write to ${target} did not read back as written; the target was left unchanged`);
+    }
     renameSync(tmpFile, target);
   } catch (err) {
     try { unlinkSync(tmpFile); } catch { /* already gone */ }
@@ -109,7 +129,14 @@ function readJson(file: string): Json | undefined {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw err;
   }
-  const v = JSON.parse(text) as unknown;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    // Never pass on the parser's message: it quotes the file's content,
+    // which may be a private key.
+    throw new Error(`not valid JSON: ${file}`);
+  }
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`not a JSON object: ${file}`);
   return v as Json;
 }
@@ -142,21 +169,55 @@ export function publicKeyOf(privateKeyPem: string): string {
     .export({ type: "spki", format: "der" }).toString("base64");
 }
 
+/** Does `pem` parse as a private key (and match `publicKey`, when given)? */
+function keyIsValid(pem: string, publicKey?: unknown): boolean {
+  try {
+    const derived = publicKeyOf(pem);
+    return typeof publicKey !== "string" || derived === publicKey;
+  } catch {
+    return false;
+  }
+}
+
+/** Read a split key file, refusing (by path, never content) one that is
+ *  empty or does not parse, so a damaged file fails where it is read, not
+ *  as an opaque decoder error at signing time. */
+function readKeyFile(keyPath: string): string {
+  const pem = readFileSync(keyPath, "utf8");
+  if (!keyIsValid(pem)) throw new Error(`key file ${keyPath} is empty or not a valid private key`);
+  return pem;
+}
+
 /** Read one slot. A complete split entry (metadata + key file) wins; else a
- *  legacy file that carries a key; else nothing. Throws on a corrupt file
- *  (callers decide whether to skip it). */
+ *  legacy file that carries a key; else nothing. When a legacy key exists
+ *  too, the split key file is checked first: an empty, garbage or
+ *  mismatched one never shadows the valid legacy key; the legacy key is
+ *  used and a warning names the damaged file. Without a legacy copy, a
+ *  damaged key file throws, naming the file, at first use of the key.
+ *  Throws on a corrupt file (callers decide whether to skip it). */
 export function loadSlot<T extends object>(slot: Slot): (T & { privateKeyPem: string }) | undefined {
   const meta = readJson(slot.metaPath);
-  if (meta && existsSync(slot.keyPath)) {
-    return hideKey(stripKey(meta) as T, () => readFileSync(slot.keyPath, "utf8"));
-  }
   const legacy = readJson(slot.legacyPath);
-  if (legacy && typeof legacy.privateKeyPem === "string") {
-    const key = legacy.privateKeyPem;
-    return hideKey(stripKey(legacy) as T, () => key);
+  const legacyKey = legacy && typeof legacy.privateKeyPem === "string" ? legacy.privateKeyPem : undefined;
+  if (meta && existsSync(slot.keyPath)) {
+    if (legacyKey === undefined) {
+      return hideKey(stripKey(meta) as T, () => readKeyFile(slot.keyPath));
+    }
+    const pem = readFileSync(slot.keyPath, "utf8");
+    if (keyIsValid(pem, meta.publicKeySpkiBase64)) return hideKey(stripKey(meta) as T, () => pem);
+    console.warn(`agent-identity: key file ${slot.keyPath} is empty, not a valid private key, or `
+      + `not this identity's key; using the key in ${slot.legacyPath} instead`);
+  }
+  if (legacy && legacyKey !== undefined) {
+    return hideKey(stripKey(legacy) as T, () => legacyKey);
   }
   if (meta) throw new Error(`identity metadata without a key file: ${slot.metaPath}`);
   return undefined;
+}
+
+/** The split key file exists but holds no usable key (see loadSlot). */
+function keyFileDamaged(slot: Slot): boolean {
+  return existsSync(slot.keyPath) && !keyIsValid(readFileSync(slot.keyPath, "utf8"));
 }
 
 /** Write the key file unless it already holds exactly this key. A different
@@ -169,6 +230,11 @@ function writeKey(base: string, slot: Slot, key: string): void {
     return;
   }
   atomicWrite(base, slot.keyPath, key, true);
+  // Nothing may depend on this key file (metadata naming it, a removed
+  // legacy copy) until it is known to hold exactly these bytes.
+  if (readFileSync(slot.keyPath, "utf8") !== key) {
+    throw new Error(`the key written to ${slot.keyPath} does not verify`);
+  }
 }
 
 /** Save a record's metadata (and, for a new identity, its key). The record
@@ -191,7 +257,12 @@ export function saveSlot(base: string, slot: Slot, record: Json): void {
       JSON.stringify({ ...meta, ...(keep ? { privateKeyPem: keep } : {}) }, null, 2));
   }
   if (split || !legacy) {
-    if (key) writeKey(base, slot, key);
+    // A damaged split key beside a valid legacy key is left exactly as it
+    // is (loadSlot already uses the legacy key and warns): never overwrite
+    // it, and never fail every re-save because of it.
+    const keepDamaged = legacy !== undefined && typeof legacy.privateKeyPem === "string"
+      && keyFileDamaged(slot);
+    if (keepDamaged) { /* metadata only */ } else if (key) writeKey(base, slot, key);
     else if (!existsSync(slot.keyPath)) {
       throw new Error(`refusing to save ${slot.metaPath} without its private key`);
     }

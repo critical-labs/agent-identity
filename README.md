@@ -77,7 +77,11 @@ Each MCP server process claims one identity from a machine-local pool at startup
 
 Identities provisioned by this version are written to `identities/` and `keys/`; nothing an agent is likely to read holds a private key. Identities in the legacy `pool/` layout keep working, and are moved by an explicit migration that writes and verifies the key file before it removes the legacy file. A migrated identity has no `pool/` file, so a 0.6.0-or-older client on the same machine no longer sees it (it cannot claim an identity it could not sign with). Both layouts share `claims/<agentId>.lock`, so one identity is never held twice. Agents should never read the files in this directory: `identity_status` and `agent-identity pool status` answer what they need.
 
-Profiles outside the pool (e.g. `default`, now `profiles/default.json` plus `keys/profile.default.pem`) are never claimed.
+Every key file is written in full, synced and read back before it replaces anything, and a temp file is removed on any failure, so a full disk leaves the old file, never a truncated one. A key file in `keys/` that is empty or damaged never shadows a valid legacy key: the legacy key is used and a warning names the file. `identity_status` and `agent-identity pool status` count the identities whose key is still in `pool/` (`legacyKeyFiles`).
+
+**Mixed versions on one machine.** Upgrade every agent-identity server and CLI on the machine before you migrate. A 0.6.0-or-older server only sees `pool/`, so it does not just miss migrated identities and new ones in `identities/`: when it finds no free identity and a fleet key is available, it **registers new permanent identities** (with their keys back in `pool/`). With `require: ["github"]` it makes one probe registration and then fails with an "onboard a new one" message, while the migrated GitHub identities sit unused. The 0.6.0 CLI (`github link`, admin onboarding) cannot find split identities either.
+
+Profiles outside the pool (e.g. `default`, now `profiles/default.json` plus `keys/profile.default.pem`) are never claimed. On a fresh machine, this version creates `profiles/default.json` and a 0.6.0 client creates its own `default.json`, so the two would use two different "default" identities.
 
 #### Requiring a GitHub-capable identity
 

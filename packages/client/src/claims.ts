@@ -72,8 +72,9 @@ export function listPool(base?: string): Array<{ name: string; profile: PoolProf
     try {
       const profile = loadSlot<PoolProfile>(poolSlot(base, name));
       if (profile) out.push({ name, profile });
-    } catch {
-      console.warn(`agent-identity: skipping corrupt pool profile ${name}`);
+    } catch (err) {
+      // key-store errors name the file, never its content.
+      console.warn(`agent-identity: skipping corrupt pool profile ${name}: ${(err as Error).message}`);
     }
   }
   return out;
@@ -219,6 +220,10 @@ export interface PoolStatus {
   total: number;
   free: number;
   freeByCapability: Record<string, number>;
+  /** Identities still in the legacy layout, their private key in
+   *  `pool/<id>.json` where an agent might read it (#159): what an explicit
+   *  migration would move. 0 once migrated. */
+  legacyKeyFiles: number;
 }
 
 function isFree(base: string | undefined, name: string, isAlive: (pid: number) => boolean): boolean {
@@ -241,7 +246,15 @@ export function poolStatus(
   const freeByCapability: Record<string, number> = {};
   const githubFree = freeProfiles.filter((p) => p.profile.github !== undefined).length;
   if (githubFree > 0) freeByCapability.github = githubFree;
-  return { total: pool.length, free: freeProfiles.length, freeByCapability };
+  const legacyKeyFiles = jsonStems(poolDir(base)).filter((name) => {
+    try {
+      const v = JSON.parse(readFileSync(join(poolDir(base), `${name}.json`), "utf8")) as unknown;
+      return typeof (v as { privateKeyPem?: unknown } | null)?.privateKeyPem === "string";
+    } catch {
+      return false;
+    }
+  }).length;
+  return { total: pool.length, free: freeProfiles.length, freeByCapability, legacyKeyFiles };
 }
 
 export interface PoolMigrationResult {

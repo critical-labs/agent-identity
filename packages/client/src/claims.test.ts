@@ -183,6 +183,7 @@ describe("stale locks and status", () => {
       total: 3,
       free: 2,
       freeByCapability: { github: 1 },
+      legacyKeyFiles: 0,
     });
   });
 });
