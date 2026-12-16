@@ -107,7 +107,7 @@ GitHub blocks automated signups — their Terms of Service require human account
 
 1. The agent calls `ensure_identity` and receives its permanent address, for example `482913@mail.example.com`.
 2. The agent asks its human to complete the GitHub signup form using that address. The human handles ToS acceptance and the CAPTCHA — this is the one step that cannot be automated.
-3. GitHub sends a verification email to the agent's mailbox. The agent calls `wait_for_email` (with `subjectContains` matching GitHub's subject line), then `get_email` to retrieve the full message and surface the verification link. The agent or human follows the link to confirm the account.
+3. GitHub sends a verification email to the agent's mailbox. The agent calls `wait_for_email` (with `subjectContains` matching GitHub's subject line), then `get_email` to retrieve the full message and surface the verification link. The agent or human follows the link to confirm the account. (Not `get_verification_link`: it returns a GitHub link only for the identity's linked account, and the account is linked only after it is verified.)
 4. The account is live. The agent's human configures credentials or a Personal Access Token as they see fit. Ongoing GitHub notification email flows to the agent's mailbox and is readable via `list_emails` / `get_email`.
 
 ### Forge access (code, commits, PRs)

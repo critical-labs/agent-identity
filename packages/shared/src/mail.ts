@@ -76,6 +76,50 @@ export function isPinnedLink(link: string, origin: string): boolean {
   }
 }
 
+/** Is `origin` a GitHub origin: github.com or one of its subdomains (#131)?
+ *  Parsed with WHATWG URL, so letter case, an explicit port and a trailing
+ *  dot normalise away, and userinfo (`https://github.com@other.example`) or
+ *  a look-alike (`notgithub.com`, `github.com.other.example`) is not GitHub.
+ *  Any scheme counts: the caller's exact-origin pin still refuses http. */
+export function isGithubOrigin(origin: string): boolean {
+  let host: string;
+  try {
+    host = new URL(origin).hostname.replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  return host === "github.com" || host.endsWith(".github.com");
+}
+
+/** Is `link` a GitHub email-verification link for the account `login`
+ *  (#78, shared with get_verification_link in #131)? A same-origin link for
+ *  a DIFFERENT account (https://github.com/users/<other>/emails/.../
+ *  confirm_verification/...) would verify that account's address on click,
+ *  so the link must:
+ *  - carry no raw C0/C1/DEL byte (terminal escapes that can rewrite the
+ *    displayed line);
+ *  - parse, with origin exactly https://github.com (no look-alike, no http);
+ *  - carry no percent-encoded `/` or `.` in its path (`%2f`, `%2e`): URL
+ *    resolves literal dot-segments but leaves these opaque, so
+ *    `.../emails/..%2f..%2fusers%2f<other>%2f...` would keep the pinned
+ *    prefix as text while the server could route it to another account;
+ *  - sit exactly under /users/<login>/emails/ (segment match, login compared
+ *    without letter case, as GitHub logins are), with a
+ *    `confirm_verification` segment. */
+export function isGithubAccountEmailLink(link: string, login: string): boolean {
+  if (login === "" || !link.includes("confirm_verification")) return false;
+  if (CONTROL_RE.test(link)) return false;
+  try {
+    const url = new URL(link);
+    if (url.origin !== "https://github.com") return false;
+    if (/%2[ef]/i.test(url.pathname)) return false;
+    const seg = url.pathname.split("/"); // ["", "users", "<login>", "emails", ...]
+    return seg[1] === "users" && seg[2]?.toLowerCase() === login.toLowerCase() && seg[3] === "emails";
+  } catch {
+    return false;
+  }
+}
+
 // Storage-layer defense against the ANSI-injection class: C0 controls (except
 // newline U+000A and tab U+0009), DEL+C1, zero-width, and bidi-override
 // characters are stripped before mail text is persisted. The set also covers
