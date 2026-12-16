@@ -37,9 +37,13 @@ export class AgentsRepo {
     private readonly domain: string,
   ) {}
 
-  async getByFingerprint(fp: string): Promise<AgentRecord | undefined> {
+  /** `consistentRead` asks for a strongly consistent read. Only register()
+   *  uses it, after a cancelled transaction, where the default read may
+   *  not yet see the record a concurrent registration just wrote (#175). */
+  async getByFingerprint(fp: string, consistentRead = false): Promise<AgentRecord | undefined> {
     const { Item } = await this.ddb.send(new GetCommand({
       TableName: this.table, Key: { PK: `AGENT#${fp}`, SK: "AGENT" },
+      ...(consistentRead ? { ConsistentRead: true } : {}),
     }));
     return Item as AgentRecord | undefined;
   }
@@ -115,7 +119,9 @@ export class AgentsRepo {
         if ((err as Error).name !== "TransactionCanceledException") throw err;
         // Either addr collision (retry new id) or concurrent register of the
         // same key (return what won — created:false, so no double ledger event).
-        const winner = await this.getByFingerprint(fp);
+        // Strongly consistent: an eventually consistent read could miss
+        // the winner and send every retry into the same cancel (#175).
+        const winner = await this.getByFingerprint(fp, true);
         if (winner) return asResult(winner);
       }
     }
