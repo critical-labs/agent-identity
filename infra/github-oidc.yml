@@ -21,6 +21,16 @@ Parameters:
     Description: >
       An AWS account can hold only one OIDC provider per URL. Set to
       false if token.actions.githubusercontent.com already exists here.
+  CdkQualifier:
+    Type: String
+    Default: hnb659fds
+    AllowedPattern: "[A-Za-z0-9_-]{1,10}"
+    Description: >
+      The qualifier of the CDK bootstrap stack the deploys go through
+      (cdk bootstrap --qualifier; the CDK default is hnb659fds). The role
+      may assume only that bootstrap's roles, cdk-<qualifier>-*. It must
+      match the qualifier the CDK app synthesizes with, or every deploy
+      fails to assume its roles.
 
 Conditions:
   ShouldCreateProvider:
@@ -65,12 +75,16 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # CDK v2 deploys through its bootstrap roles (cdk-*), so we
-              # delegate instead of enumerating service permissions.
+              # CDK v2 deploys through its bootstrap roles, so we delegate
+              # instead of enumerating service permissions. Only the roles of
+              # the one bootstrap stack named by CdkQualifier: cdk deploy
+              # assumes its deploy and file-publishing roles (and its lookup
+              # and image-publishing roles once the app uses lookups or Docker
+              # assets), never any other role whose name starts with cdk-.
               - Effect: Allow
                 Action: sts:AssumeRole
                 Resource:
-                  Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-*
+                  Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-*
               # SES rule-set activation APIs do not support resource scoping.
               - Effect: Allow
                 Action:
