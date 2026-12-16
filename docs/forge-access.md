@@ -121,8 +121,8 @@ lowercase hex SHA, because the value reaches upstream URL paths. Then:
 | Branch on the fork | Result |
 |---|---|
 | missing | created at exactly `baseSha`. If the fork cannot see that commit: `base_not_found` (409). Run `forge_sync` on the fork, then deliver again. The proxy never falls back to another parent. |
-| head is the base, or the base is an ancestor of the head (a follow-up push with the original base) | committed on the head, as before. |
-| head is an ancestor of the base (the branch is behind) | GitHub: committed on the base, so the ref update is a lossless fast-forward. GitLab: refused (`base_conflict`), because moving the branch needs `force`, which is not atomic against a concurrent push. Deliver to a new branch. |
+| head is the base, or the base is an ancestor of the head (a follow-up push with the original base) | committed on the head, as before. On GitLab, a push that lands between the check and the commit is not detected by the forge, because its commits API takes no expected parent. The commit then lands on the moved head, and `parentSha` shows it (`forge_deliver` and `forge_commit` turn the mismatch into a warning; a direct API caller must compare it). |
+| head is an ancestor of the base (the branch is behind) | GitHub: committed on the base, so the ref update is a lossless fast-forward. The result's `fastForwardedFrom` names the previous head: the branch, and any open PR on it, now also holds the commits in between. GitLab: refused (`base_conflict`), because moving the branch needs `force`, which is not atomic against a concurrent push. Deliver to a new branch. |
 | diverged from the base, or unrelated | refused (`base_conflict`, 409). Deliver to a new branch from the base. |
 
 Both refusals come before anything is written. `forge_deliver` (and
@@ -135,12 +135,24 @@ Every commit result carries **`parentSha`**, the parent the commit was really
 built on. On GitHub it also carries **`treeSha`**. GitLab's API exposes no
 tree id, so it is absent there. Check `parentSha` before opening a PR.
 
+**The tree check.** `base..HEAD` lists only paths that differ from the base.
+On an existing branch, a path the branch already holds but your HEAD no
+longer differs on (a file reverted to its base content, or removed again,
+since the last push) keeps the branch's version. A stale base, older than the
+one the branch was delivered from, rewrites the touched files without the
+upstream changes in between. So `forge_deliver` compares the commit's
+`treeSha` with the local `HEAD^{tree}` and adds a **`warning`** when they
+differ. On GitLab, which reports no tree, it warns whenever the commit was
+built on anything other than the base itself.
+
 **Version skew.** The proxy deploys separately from the npm client. An older
-proxy ignores `baseSha` and has no preflight route. The client then still
-commits, but the result carries a **`warning`** that the parent is
-unconfirmed, never plain success. A `parentSha` that differs from the
-preflight's answer (the branch moved in between) is flagged the same way. An
-old client against a new proxy sends no `baseSha` and behaves as before.
+proxy ignores `baseSha` and has no preflight route, so it would rebuild the
+silent revert this exists to stop. The client therefore **refuses** before
+uploading anything: the proxy must be updated first. Deploy the proxy, then
+release the client. After the write, every doubt is a `warning`, never plain
+success: a missing `parentSha`, one that differs from the preflight's answer
+(the branch moved in between), or a fast-forward. An old client against a new
+proxy sends no `baseSha` and behaves as before.
 
 ## Why GitLab beats GitHub for agents
 

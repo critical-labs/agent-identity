@@ -144,6 +144,10 @@ export interface CommitResult {
   /** The commit's tree SHA (#137). Absent on GitLab (its API exposes no
    *  tree id) and from proxies predating the field. */
   treeSha?: string;
+  /** Set when a pinned base was ahead of the existing branch (#137): the
+   *  branch's previous head. The branch was fast-forwarded onto the base, so
+   *  it (and any open PR on it) now also holds the commits in between. */
+  fastForwardedFrom?: string;
 }
 
 /** Where a commit with a pinned base would be parented (#137): the
@@ -156,6 +160,8 @@ export interface CommitBaseSpec {
 export interface CommitBaseResult {
   parentSha: string;
   branchExists: boolean;
+  /** The branch head the commit would fast-forward from (see CommitResult). */
+  fastForwardedFrom?: string;
 }
 
 /** An edit to a PR/MR the acting account opened. At least one field is

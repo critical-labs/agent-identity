@@ -202,9 +202,15 @@ export class GithubForge implements Forge {
    *  policy-gates before any call. */
   private async resolveBranchHead(
     r: string, branch: string, agentId: string, baseSha?: string,
-  ): Promise<string> {
+  ): Promise<{ sha: string; fastForwardedFrom?: string }> {
+    // On an existing branch, a parent other than its head means the branch
+    // is behind the pinned base and moves onto it: report where it was.
+    const onBranch = async (head: string) => {
+      const sha = baseSha ? await this.parentForBase(r, head, baseSha, agentId) : head;
+      return sha === head ? { sha } : { sha, fastForwardedFrom: head };
+    };
     const head = await this.readBranchHead(r, branch, agentId);
-    if (head !== undefined) return baseSha ? this.parentForBase(r, head, baseSha, agentId) : head;
+    if (head !== undefined) return onBranch(head);
     let start: string;
     if (baseSha) {
       await this.assertCommitVisible(r, baseSha, agentId);
@@ -220,14 +226,14 @@ export class GithubForge implements Forge {
     try {
       await this.gh("POST", `${r}/git/refs`, agentId,
         { ref: `refs/heads/${branch}`, sha: start }, true);
-      return start;
+      return { sha: start };
     } catch (err) {
       // The ref appeared between check and create — commit onto it as-is,
       // under the same base rules as any existing branch.
       if (err instanceof ForgeError && err.upstream === 422 && /already exists/i.test(err.message)) {
         const raced = await this.readBranchHead(r, branch, agentId);
         if (raced === undefined) throw err;
-        return baseSha ? this.parentForBase(r, raced, baseSha, agentId) : raced;
+        return onBranch(raced);
       }
       throw err;
     }
@@ -242,7 +248,8 @@ export class GithubForge implements Forge {
       await this.assertCommitVisible(r, spec.baseSha, actor.name);
       return { parentSha: spec.baseSha, branchExists: false };
     }
-    return { parentSha: await this.parentForBase(r, head, spec.baseSha, actor.name), branchExists: true };
+    const parentSha = await this.parentForBase(r, head, spec.baseSha, actor.name);
+    return { parentSha, branchExists: true, ...(parentSha !== head ? { fastForwardedFrom: head } : {}) };
   }
 
   /** One tree entry as the git-data API expects it. An add/modify sets
@@ -270,7 +277,7 @@ export class GithubForge implements Forge {
     // move. When signing is off this returns undefined (unsigned, as before).
     const signer = await this.opts.credentials.resolveCommitSigner("github", actor.name);
 
-    const headSha = await this.resolveBranchHead(r, branch, actor.name, baseSha);
+    const { sha: headSha, fastForwardedFrom } = await this.resolveBranchHead(r, branch, actor.name, baseSha);
     const baseCommit = await this.gh<{ tree: { sha: string } }>(
       "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true);
     const tree = await this.gh<{ sha: string }>("POST", `${r}/git/trees`, actor.name, {
@@ -309,7 +316,10 @@ export class GithubForge implements Forge {
       "POST", `${r}/git/commits`, actor.name, body, true);
     await this.gh("PATCH", `${r}/git/refs/heads/${encodeURIComponent(branch)}`, actor.name,
       { sha: commit.sha, force: false }, true);
-    return { sha: commit.sha, url: commit.html_url, parentSha: headSha, treeSha: tree.sha };
+    return {
+      sha: commit.sha, url: commit.html_url, parentSha: headSha, treeSha: tree.sha,
+      ...(fastForwardedFrom ? { fastForwardedFrom } : {}),
+    };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {

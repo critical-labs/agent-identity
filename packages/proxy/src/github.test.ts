@@ -376,6 +376,7 @@ describe("GithubForge pinned base (#137)", () => {
     const forge = new GithubForge({ credentials, fetch: fn });
     const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
     expect(r.parentSha).toBe(HEAD);
+    expect(r.fastForwardedFrom).toBeUndefined();
     expect(parentsOf(calls)).toEqual([HEAD]);
   });
 
@@ -388,6 +389,8 @@ describe("GithubForge pinned base (#137)", () => {
     const forge = new GithubForge({ credentials, fetch: fn });
     const r = await forge.commitChanges(ref, { branch: "feat-x", ...changes }, actor);
     expect(r.parentSha).toBe(BASE);
+    // The branch moved past where it was: the previous head is reported.
+    expect(r.fastForwardedFrom).toBe(HEAD);
     expect(parentsOf(calls)).toEqual([BASE]);
     const patch = calls.find((c) => c.init.method === "PATCH")!;
     expect(JSON.parse(patch.init.body as string)).toEqual({ sha: "commit1", force: false });
@@ -448,7 +451,7 @@ describe("GithubForge pinned base (#137)", () => {
     });
     await expect(new GithubForge({ credentials, fetch: behind.fn })
       .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor))
-      .resolves.toEqual({ parentSha: BASE, branchExists: true });
+      .resolves.toEqual({ parentSha: BASE, branchExists: true, fastForwardedFrom: HEAD });
     expect(writes(behind.calls)).toEqual([]);
   });
 

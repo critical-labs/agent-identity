@@ -99,34 +99,44 @@ export function makeTools(
   // #137 base pinning. A full lowercase hex SHA is all the proxy accepts.
   const isFullSha = (v: string) => /^[0-9a-f]{40}$/.test(v);
   // Read-only preflight, run BEFORE any blob upload so a refusal (fork
-  // behind its upstream, diverged branch) writes nothing. Undefined: the
-  // proxy predates the route; verifyParent then flags the result.
-  const preflight = (service: string, ref: RepoRef, branch: string, baseSha: string) =>
-    manager.client().forgeCommitBase(service, ref, { branch, baseSha });
-  // Version skew: an old proxy ignores baseSha and reports no parent. A
-  // pinned commit whose parent is unconfirmed, or differs from the
-  // preflight's answer, is never returned as plain success.
-  const verifyParent = (
-    result: CommitResult, baseSha: string, plan: CommitBaseResult | undefined,
-  ): CommitResult & { warning?: string } => {
-    if (!result.parentSha) {
-      return {
-        ...result,
-        warning: `the proxy did not confirm the commit's parent (it predates base pinning, #137), `
-          + `so base ${baseSha} may have been ignored: check that ${result.sha}'s parent is `
-          + `${plan?.parentSha ?? baseSha} before opening a PR`,
-      };
+  // behind its upstream, diverged branch) writes nothing. A proxy that
+  // predates the route would also ignore baseSha and parent the commit
+  // wherever it used to (the #137 silent revert), so that is a refusal too,
+  // before anything is uploaded.
+  const preflight = async (
+    service: string, ref: RepoRef, branch: string, baseSha: string,
+  ): Promise<CommitBaseResult> => {
+    const plan = await manager.client().forgeCommitBase(service, ref, { branch, baseSha });
+    if (!plan) {
+      throw new Error(`this forge proxy predates base pinning (#137): it would ignore base ${baseSha} `
+        + "and could build the commit on another parent. Nothing was written; the proxy must be "
+        + "updated (redeployed) before delivering with a pinned base");
     }
-    const expected = plan?.parentSha ?? baseSha;
-    if (result.parentSha !== expected) {
-      return {
-        ...result,
-        warning: `commit ${result.sha} was built on ${result.parentSha}, not on ${expected} as `
-          + `planned for base ${baseSha} (the branch moved meanwhile): check the branch before opening a PR`,
-      };
-    }
-    return result;
+    return plan;
   };
+  // After the write, every doubt is an explicit warning, never plain success:
+  // an unconfirmed parent (the proxy reported none), a parent other than the
+  // preflight's answer (the branch moved in between), and a branch that was
+  // fast-forwarded onto the base past where it was.
+  const parentWarnings = (
+    result: CommitResult, baseSha: string, plan: CommitBaseResult,
+  ): string[] => {
+    const out: string[] = [];
+    if (!result.parentSha) {
+      out.push(`the proxy did not confirm the commit's parent, so base ${baseSha} may have been `
+        + `ignored: check that ${result.sha}'s parent is ${plan.parentSha} before opening a PR`);
+    } else if (result.parentSha !== plan.parentSha) {
+      out.push(`commit ${result.sha} was built on ${result.parentSha}, not on ${plan.parentSha} as `
+        + `planned for base ${baseSha} (the branch moved meanwhile): check the branch before opening a PR`);
+    }
+    if (result.fastForwardedFrom) {
+      out.push(`the branch was fast-forwarded from ${result.fastForwardedFrom} onto base ${baseSha} `
+        + "before the commit, so it (and any open PR on it) now also holds the commits in between");
+    }
+    return out;
+  };
+  const withWarnings = <T extends object>(result: T, warnings: string[]): T & { warning?: string } =>
+    (warnings.length > 0 ? { ...result, warning: warnings.join("; ") } : result);
 
   return {
     ensureIdentity(args: { require?: string[] } = {}) {
@@ -319,7 +329,8 @@ export function makeTools(
         }
         const plan = baseSha ? await preflight(service, ref, args.branch, baseSha) : undefined;
         const pinned = baseSha ? { baseSha } : {};
-        const done = (r: CommitResult) => (baseSha ? verifyParent(r, baseSha, plan) : r);
+        const done = (r: CommitResult) =>
+          (baseSha && plan ? withWarnings(r, parentWarnings(r, baseSha, plan)) : r);
         // Small-path back-compat: an all-inline change still routes through the
         // original /commit path, byte-for-byte the old behavior.
         const allInline = args.files.every((f) =>
@@ -381,6 +392,8 @@ export function makeTools(
         if (!isFullSha(baseSha)) {
           return { error: `base "${args.base}" does not name a commit in ${args.dir}` };
         }
+        // The tree the delivered commit should end up with (compared after).
+        const localTree = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
         // --no-renames so every path is a plain A/M/D/T we can read or delete;
         // base..HEAD delivers the committed branch relative to base.
         const out = await env.git(
@@ -408,9 +421,31 @@ export function makeTools(
         if (changes.length === 0) {
           return { error: `no changes to deliver between ${args.base} and HEAD` };
         }
-        return verifyParent(await manager.client().forgeCommitChanges(service, ref, {
+        const result = await manager.client().forgeCommitChanges(service, ref, {
           branch: args.branch, message: args.message, changes, baseSha,
-        }), baseSha, plan);
+        });
+        const warnings = parentWarnings(result, baseSha, plan);
+        // base..HEAD only carries paths that differ from the base. On an
+        // existing branch, a path the branch holds but the local HEAD no
+        // longer differs on (reverted to its base content, or removed again
+        // since the last push) keeps the branch's version; and a stale base,
+        // older than the one the branch was delivered from, rewrites touched
+        // files without the upstream changes in between. Either way the trees
+        // differ, so say so. GitLab reports no tree: there, any parent other
+        // than the base itself is the case to check by hand.
+        if (result.treeSha) {
+          if (result.treeSha !== localTree) {
+            warnings.push(`the delivered commit's tree ${result.treeSha} differs from your local HEAD `
+              + `tree ${localTree}: the branch holds content your HEAD does not (a file reverted or `
+              + "removed since the last push, or a stale base older than the branch's); compare "
+              + "them before opening a PR");
+          }
+        } else if (result.parentSha && result.parentSha !== baseSha) {
+          warnings.push(`the forge reports no tree id, so this tool cannot compare trees, and the commit `
+            + `was built on ${result.parentSha}, not on base ${baseSha}: check that the branch holds `
+            + "exactly your local HEAD's content before opening a PR");
+        }
+        return withWarnings(result, warnings);
       } catch (err) {
         return { error: (err as Error).message };
       }

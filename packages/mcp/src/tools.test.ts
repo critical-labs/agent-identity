@@ -561,9 +561,27 @@ describe("forge_commit pinned base (#137)", () => {
     expect(forgeCommit).not.toHaveBeenCalled();
   });
 
-  it("warns when an old proxy returns no parentSha for a pinned base", async () => {
+  it("refuses, writing NOTHING, when the proxy predates base pinning (no preflight route)", async () => {
+    const forgeCommit = vi.fn();
+    const forgePutBlob = vi.fn();
+    const forgeCommitChanges = vi.fn();
     const tools = makeTools(mgr({
-      forgeCommitBase: vi.fn(async () => undefined),
+      forgeCommitBase: vi.fn(async () => undefined), forgeCommit, forgePutBlob, forgeCommitChanges,
+    }), env);
+    for (const files of [[{ path: "a", content: "x" }], [{ path: "a", contentPath: "a" }]]) {
+      const res = await tools.forgeCommit({
+        owner: "fork", repo: "r", branch: "b", message: "m", baseSha: BASE, files,
+      });
+      expect(res).toEqual({ error: expect.stringMatching(/predates base pinning.*must be updated/s) });
+    }
+    expect(forgeCommit).not.toHaveBeenCalled();
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeCommitChanges).not.toHaveBeenCalled();
+  });
+
+  it("still warns after the commit when the proxy answered the preflight but returned no parentSha", async () => {
+    const tools = makeTools(mgr({
+      forgeCommitBase: vi.fn(async () => ({ parentSha: BASE, branchExists: true })),
       forgeCommit: vi.fn(async () => ({ sha: "c1", url: "u" })),
     }), env);
     const res = await tools.forgeCommit({
@@ -597,9 +615,11 @@ describe("forge_deliver (#118)", () => {
       ...over,
     };
   }
-  const gitWith = (isRepo: string, diff: string, resolved = `${BASE}\n`) =>
+  // `tree` is the local HEAD^{tree} the delivered commit's tree is compared with.
+  const gitWith = (isRepo: string, diff: string, resolved = `${BASE}\n`, tree = "t1\n") =>
     vi.fn(async (args: string[]) => {
       if (args[0] === "rev-parse" && args[1] === "--verify") return resolved;
+      if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return tree;
       return args[0] === "rev-parse" ? isRepo : diff;
     });
 
@@ -609,7 +629,7 @@ describe("forge_deliver (#118)", () => {
       sha: "c9", url: "https://forge/c9", parentSha: BASE, treeSha: "t9",
     }));
     const git = gitWith("true\n",
-      "A\tadded.ts\nM\tchanged/mod.ts\nD\tremoved.ts\nT\ttypechg.ts\n");
+      "A\tadded.ts\nM\tchanged/mod.ts\nD\tremoved.ts\nT\ttypechg.ts\n", `${BASE}\n`, "t9\n");
     const e = env({ git });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), e);
     const res = await tools.forgeDeliver({
@@ -738,15 +758,73 @@ describe("forge_deliver (#118)", () => {
       expect(forgeCommitChanges).not.toHaveBeenCalled();
     });
 
-    it("warns when the proxy predates base pinning (no preflight route, no parentSha)", async () => {
+    it("refuses before any upload when the proxy predates base pinning (no preflight route)", async () => {
       const forgeCommitBase = vi.fn(async () => undefined);
-      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u" }));
+      const forgePutBlob = vi.fn();
+      const forgeCommitChanges = vi.fn();
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob, forgeCommitChanges }),
+        env({ git: gitWith("true\n", "A\tx.ts\n") }));
+      const res = await tools.forgeDeliver(args);
+      expect(res).toEqual({ error: expect.stringMatching(/predates base pinning.*must be updated/s) });
+      expect((res as { error: string }).error).toContain(BASE);
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeCommitChanges).not.toHaveBeenCalled();
+    });
+
+    it("still warns after the commit when the result carries no parentSha", async () => {
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", treeSha: "t1" }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", "A\tx.ts\n") }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toMatch(/did not confirm/);
+    });
+
+    it("warns when the delivered tree differs from the local HEAD tree (file reverted since the last push)", async () => {
+      // Follow-up push onto an existing branch H: a file changed in the first
+      // push and since reverted to its base content is not in base..HEAD, so
+      // H's version survives and the trees differ.
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitBase = vi.fn(async () => ({ parentSha: H, branchExists: true }));
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", parentSha: H, treeSha: "remote" }));
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", "A\tx.ts\n", `${BASE}\n`, "local\n") }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.sha).toBe("c1");
+      expect(res.warning).toMatch(/tree remote differs from your local HEAD tree local/);
+      expect(res.warning).toMatch(/stale base/);
+    });
+
+    it("gives no warning when the delivered tree equals the local HEAD tree, even on an ancestor base", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitBase = vi.fn(async () => ({ parentSha: H, branchExists: true }));
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", parentSha: H, treeSha: "t1" }));
       const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
         env({ git: gitWith("true\n", "A\tx.ts\n") }));
       const res = await tools.forgeDeliver(args) as Record<string, string>;
-      expect(res.sha).toBe("c1");
-      expect(res.warning).toMatch(/did not confirm/);
-      expect(res.warning).toContain(BASE);
+      expect(res.warning).toBeUndefined();
+    });
+
+    it("on GitLab (no treeSha) warns when the parent is not the base itself", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const run = async (parentSha: string) => {
+        const tools = makeTools(managerWith({
+          forgeCommitBase: vi.fn(async () => ({ parentSha, branchExists: true })),
+          forgeCommitChanges: vi.fn(async () => ({ sha: "c1", url: "u", parentSha })),
+        }), env({ git: gitWith("true\n", "A\tx.ts\n") }));
+        return await tools.forgeDeliver({ ...args, service: "gitlab" }) as Record<string, string>;
+      };
+      expect((await run(H)).warning).toMatch(/cannot compare trees/);
+      expect((await run(BASE)).warning).toBeUndefined();
+    });
+
+    it("tells the caller when the branch was fast-forwarded onto the base", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitChanges = vi.fn(async () => ({ ...ok, fastForwardedFrom: H }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", "A\tx.ts\n") }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.fastForwardedFrom).toBe(H);
+      expect(res.warning).toMatch(new RegExp(`fast-forwarded from ${H}`));
     });
 
     it("warns when the commit's parent differs from the preflight's answer", async () => {
