@@ -1,7 +1,7 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
   ForgeProvisionResult, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec,
-  PrResult, PrSpec, PrUpdateSpec,
+  MergeBaseResult, MergeBaseSpec, PrResult, PrSpec, PrUpdateSpec,
   RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 
@@ -107,6 +107,16 @@ export interface Forge {
    *  the shared fork account, outside the authored-and-signed commit path.
    *  The agent starts a new branch instead. */
   syncFork(ref: RepoRef, branch: string, actor: Author): Promise<SyncResult>;
+  /** Bring a PR branch of the identity's FORK up to date with its base by
+   *  ONE two-parent merge commit (#156). `ref` names the fork; the proxy
+   *  policy pins it exactly like a commit. Both parents are derived by the
+   *  adapter (branch head; head of the open PR's base branch on the fork's
+   *  parent), never taken from the caller, whose `baseSha`/`headSha` only
+   *  pin what it merged against. Every refusal comes before the first write;
+   *  the commit goes through the same authored-and-signed path as a commit,
+   *  and the ref update is never forced. Adapters that cannot do this refuse
+   *  with ForgeError("invalid") before any call. */
+  mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author): Promise<MergeBaseResult>;
   /** The repo's ACTUAL visibility on the forge right now. Adapters answer
    *  "public" ONLY for a world-readable repo; private, internal, and
    *  malformed upstream payloads all collapse to "private". The proxy uses

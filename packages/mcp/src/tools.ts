@@ -361,6 +361,73 @@ export function makeTools(
       }
     },
 
+    // Bring a PR branch of the fork up to date with its base (#156): the
+    // caller merges locally (HEAD = the merge, `base` = the base head it
+    // merged), and the proxy writes ONE two-parent merge commit whose tree is
+    // the base's tree plus this diff. Mirrors forgeDeliver's diff and
+    // streaming, with three extra local guards before anything is uploaded:
+    // a clean tracked tree (bytes are read from the working tree), HEAD must
+    // contain `base` (else the diff would revert base work), and a non-empty
+    // diff. The forge's tree is compared with the local merge tree after.
+    async forgeMergeBase(args: {
+      service?: string; owner: string; repo: string; dir: string; base: string; branch: string;
+      baseBranch?: string; headSha?: string; message?: string; resolved?: string[];
+    }) {
+      try {
+        const service = args.service ?? "github";
+        const ref: RepoRef = { owner: args.owner, name: args.repo };
+        const realDir = env.resolvePath(env.cwd(), args.dir);
+        const inside = (await env.git(["rev-parse", "--is-inside-work-tree"], realDir)).trim();
+        if (inside !== "true") return { error: `not a git repository: ${args.dir}` };
+        const dirty = (await env.git(["status", "--porcelain", "--untracked-files=no"], realDir)).trim();
+        if (dirty) {
+          return { error: "the worktree has uncommitted changes to tracked files; commit the merge first "
+            + "(the delivered bytes are read from the working tree)" };
+        }
+        const baseSha = (await env.git(["rev-parse", "--verify", `${args.base}^{commit}`], realDir)).trim();
+        try {
+          await env.git(["merge-base", "--is-ancestor", baseSha, "HEAD"], realDir);
+        } catch {
+          return { error: `HEAD does not contain ${args.base} (${baseSha}); merge it locally first, `
+            + "or the merge commit would revert the base's changes" };
+        }
+        const localTreeSha = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
+        const out = await env.git(["diff", "--name-status", "--no-renames", `${baseSha}..HEAD`], realDir);
+        const changes: CommitChange[] = [];
+        for (const line of out.split("\n")) {
+          const tab = line.indexOf("\t");
+          if (tab === -1) continue;
+          const status = line.slice(0, tab);
+          const path = line.slice(tab + 1).trim();
+          if (!path) continue;
+          if (status.startsWith("D")) {
+            changes.push({ path, deleted: true });
+            continue;
+          }
+          const base64 = (await env.readInside(realDir, path)).toString("base64");
+          changes.push(await streamedAdd(service, ref, path, base64));
+        }
+        if (changes.length === 0) {
+          return { error: `no changes between ${args.base} and HEAD: the branch would have no changes of its own` };
+        }
+        const r = await manager.client().forgeMergeBase(service, ref, {
+          branch: args.branch, baseSha, changes,
+          ...(args.headSha !== undefined ? { headSha: args.headSha } : {}),
+          ...(args.baseBranch !== undefined ? { base: args.baseBranch } : {}),
+          ...(args.message !== undefined ? { message: args.message } : {}),
+          ...(args.resolved !== undefined ? { resolved: args.resolved } : {}),
+        });
+        const treeMatchesLocal = r.treeSha === localTreeSha;
+        const mismatch = treeMatchesLocal ? undefined
+          : `the merge commit's tree ${r.treeSha} differs from the local merge tree ${localTreeSha}; `
+            + "compare them before asking for review";
+        const warning = [r.warning, mismatch].filter((w) => w !== undefined).join("; ");
+        return { ...r, localTreeSha, treeMatchesLocal, ...(warning ? { warning } : {}) };
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    },
+
     async forgeOpenPr(args: {
       service?: string; owner: string; repo: string;
       head: string; base: string; title: string; body: string;

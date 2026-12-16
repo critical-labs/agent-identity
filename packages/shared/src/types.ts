@@ -206,3 +206,43 @@ export interface SyncResult {
   baseBranch: string;
   message: string;
 }
+
+/** Bring a pull request branch on the agent's FORK up to date with its base
+ *  by a real two-parent merge commit (forge_merge_base, #156). The proxy
+ *  derives both parents itself: the first is the branch's current head on
+ *  the fork, the second the current head of the base branch of the open PR
+ *  from this branch on the fork's parent repo. The caller only pins what it
+ *  merged against, and is refused when either moved. `changes` are the
+ *  caller's resolved files relative to `baseSha` (the same change items
+ *  commitChanges takes); the tree is the base head's tree plus them. */
+export interface MergeBaseSpec {
+  branch: string;
+  /** The base head the caller merged against; must equal the current head. */
+  baseSha: string;
+  changes: CommitChange[];
+  /** The branch head the caller merged against; refused when it moved. */
+  headSha?: string;
+  /** The PR's base branch name, only needed when several open PRs leave
+   *  this branch. */
+  base?: string;
+  message?: string;
+  /** Paths resolved by hand; recorded as `Resolved-by-hand:` trailers. */
+  resolved?: string[];
+}
+
+export interface MergeBaseResult {
+  sha: string;
+  url: string;
+  /** [branch head, base head], in that order, as the forge recorded them. */
+  parents: string[];
+  treeSha: string;
+  /** The base the branch was brought up to date with: "<owner>/<repo>:<branch>". */
+  base: string;
+  /** The open pull request whose base was merged. */
+  pullRequest: number;
+  /** Paths the PR changed whose change is no longer in the merged tree: the
+   *  caller neither sent them nor listed them in `resolved`, and the base's
+   *  version won. */
+  droppedPaths: string[];
+  warning?: string;
+}

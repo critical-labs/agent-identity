@@ -4,7 +4,7 @@ import {
 import {
   sanitizeAttestedEvent,
   type ActivityEvent, type CommitChange, type IssueSpec, type IssueUpdateSpec,
-  type RepoRef, type RepoVisibility,
+  type MergeBaseSpec, type RepoRef, type RepoVisibility,
 } from "@agent-identity/shared";
 import type { Context } from "hono";
 import { Hono } from "hono";
@@ -510,6 +510,56 @@ export function createProxyApp(deps: ProxyDeps): Hono {
         ...(await visibilityStamp(g, [ref])),
       },
     }), (r) => ({ branch, mergeType: r.mergeType }));
+  });
+
+  // Bring a PR branch of the FORK up to date with its base by one two-parent
+  // merge commit (#156). `owner`/`repo` name the fork: the op writes a tree,
+  // a commit and a ref there, so it is fork-namespace-pinned (op.kind
+  // "merge_base", see policy.ts) and refused before the adapter is reached
+  // when aimed anywhere else. The adapter derives both parents itself;
+  // `baseSha` is required because the caller's changes were computed against
+  // it, and a base that moved since is refused there.
+  const isSha = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(v);
+  // Hand-resolved paths become commit trailers: one line each, so no line
+  // break or control character may ride in.
+  const isPathList = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.length <= 300
+    && v.every((p) => isStr(p) && !/[\u0000-\u001f\u007f]/.test(p));
+  app.post("/forge/:service/merge-base", async (c) => {
+    const g = guard(c);
+    if (g instanceof Response) return g;
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch)
+      || !isSha(b.baseSha) || !isChanges(b.changes)
+      || (b.headSha !== undefined && !isSha(b.headSha))
+      || (b.base !== undefined && !isBranch(b.base))
+      || (b.message !== undefined && !isStr(b.message))
+      || (b.resolved !== undefined && !isPathList(b.resolved))) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const op: ForgeOp = { service: g.service, kind: "merge_base", owner: b.owner, repo: b.repo };
+    const ref: RepoRef = { owner: b.owner, name: b.repo };
+    const repo = `${b.owner}/${b.repo}`;
+    const spec: MergeBaseSpec = {
+      branch: b.branch, baseSha: b.baseSha, changes: b.changes as CommitChange[],
+      ...(b.headSha !== undefined ? { headSha: b.headSha as string } : {}),
+      ...(b.base !== undefined ? { base: b.base as string } : {}),
+      ...(b.message !== undefined ? { message: b.message as string } : {}),
+      ...(b.resolved !== undefined ? { resolved: b.resolved as string[] } : {}),
+    };
+    return run(c, g, op, () => g.forge.mergeBase(ref, spec, g.actor), async (r) => ({
+      type: "forge_merge_base",
+      summary: `merged the base into ${repo}@${spec.branch}`,
+      detail: {
+        service: g.service, repo, branch: spec.branch, sha: r.sha, base: r.base,
+        pullRequest: r.pullRequest, dropped: r.droppedPaths.length,
+        ...(await visibilityStamp(g, [ref])),
+      },
+      ref: r.url,
+    }), (r) => ({
+      branch: spec.branch, base: r.base, pullRequest: r.pullRequest,
+      parents: r.parents.join(","), dropped: r.droppedPaths.length,
+    }));
   });
 
   app.post("/forge/:service/provision", async (c) => {

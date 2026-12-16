@@ -1,7 +1,7 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
-  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
-  RepoInfo, RepoRef, RepoVisibility, SyncResult,
+  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, MergeBaseResult, MergeBaseSpec,
+  PrResult, PrSpec, PrUpdateSpec, RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 import {
   ForgeError, type Author, type CredentialStore, type Forge,
@@ -384,6 +384,17 @@ export class GitlabForge implements Forge {
     throw new ForgeError(
       "invalid",
       "gitlab does not support syncing a fork from upstream; re-fork to get a fresh base",
+      400);
+  }
+
+  /** Not implemented on GitLab (#156): refused before any call, so a
+   *  GitHub-style merge routed here fails loudly. GitLab's own merge
+   *  request "rebase" or "update" actions, or a fresh branch, are the way to
+   *  bring a GitLab MR up to date for now. */
+  async mergeBase(_ref: RepoRef, _spec: MergeBaseSpec, _actor: Author): Promise<MergeBaseResult> {
+    throw new ForgeError(
+      "invalid",
+      "gitlab does not support forge_merge_base yet; open a new merge request from a fresh branch",
       400);
   }
 

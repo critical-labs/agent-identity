@@ -416,6 +416,17 @@ describe("GitlabForge.syncFork", () => {
   });
 });
 
+describe("GitlabForge.mergeBase (#156)", () => {
+  it("is refused clearly before any call", async () => {
+    const { fn, calls } = makeFetch({});
+    const forge = new GitlabForge({ credentials, fetch: fn });
+    await expect(forge.mergeBase({ owner: "agent-482913", name: "r" },
+      { branch: "feat", baseSha: "b".repeat(40), changes: [{ path: "a", deleted: true }] }, actor))
+      .rejects.toMatchObject({ kind: "invalid", message: expect.stringContaining("forge_merge_base") });
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe("GitlabForge.repoVisibility", () => {
   const vis = async (json: unknown) => {
     const { fn } = makeFetch({ [`GET ${P}`]: { json } });

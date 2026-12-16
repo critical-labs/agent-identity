@@ -2,7 +2,8 @@ import type { AgentRecord, NoncesRepo } from "@agent-identity/api";
 import {
   canonicalString, generateKeypair, parseRepoAllowlist, publicView, sign,
   type ActivityEvent, type BlobSpec, type CommitChangesSpec, type CommitSpec,
-  type IssueSpec, type IssueUpdateSpec, type PrSpec, type PrUpdateSpec, type RepoRef, type RepoVisibility, type SyncResult,
+  type IssueSpec, type IssueUpdateSpec, type MergeBaseSpec, type PrSpec, type PrUpdateSpec, type RepoRef,
+  type RepoVisibility, type SyncResult,
 } from "@agent-identity/shared";
 import { describe, expect, it, vi } from "vitest";
 import { createProxyApp, type ProxyDeps } from "./app.js";
@@ -95,6 +96,15 @@ export class FakeForge implements Forge {
     return this.syncResult ?? {
       mergeType: "fast-forward" as const, baseBranch: "critical-labs:main",
       message: "Successfully fetched and fast-forwarded from upstream critical-labs:main",
+    };
+  }
+  async mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author) {
+    this.calls.push(["mergeBase", ref, spec, actor]);
+    if (this.failWith) throw this.failWith;
+    return {
+      sha: "m1", url: "https://github.com/fork-acct/agent-identity/commit/m1",
+      parents: ["a".repeat(40), spec.baseSha], treeSha: "t1",
+      base: "critical-labs/agent-identity:main", pullRequest: 7, droppedPaths: [],
     };
   }
   // Visibility knob: a single value, or per-ref for fork tests.
@@ -801,6 +811,104 @@ describe("POST /forge/:service/sync", () => {
       expect(res.status, JSON.stringify(bad)).toBe(400);
     }
     expect(forge.calls).toHaveLength(0);
+  });
+});
+
+describe("POST /forge/:service/merge-base (#156)", () => {
+  const path = "/forge/github/merge-base";
+  const BASE = "b".repeat(40);
+  const ok = {
+    owner: "fork-acct", repo: "agent-identity", branch: "feat", baseSha: BASE,
+    changes: [{ path: "a.ts", blobSha: "blob1" }],
+  };
+
+  it("hands the adapter the spec and writes an attested forge_merge_base event", async () => {
+    const ledger = new FakeLedger();
+    const { deps, forge, audit } = makeDeps({ activity: ledger });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({ ...ok, headSha: "a".repeat(40), resolved: ["a.ts"], message: "merge" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(expect.objectContaining({ sha: "m1", parents: ["a".repeat(40), BASE] }));
+    expect(forge.calls.find((c) => c[0] === "mergeBase")).toEqual(["mergeBase",
+      { owner: "fork-acct", name: "agent-identity" },
+      {
+        branch: "feat", baseSha: BASE, changes: ok.changes, headSha: "a".repeat(40),
+        message: "merge", resolved: ["a.ts"],
+      },
+      { name: "482913", email: "482913@agents.example" }]);
+    expect(ledger.events[0]).toEqual(expect.objectContaining({
+      class: "attested", type: "forge_merge_base",
+      summary: "merged the base into fork-acct/agent-identity@feat",
+      detail: {
+        service: "github", repo: "fork-acct/agent-identity", branch: "feat", sha: "m1",
+        base: "critical-labs/agent-identity:main", pullRequest: 7, dropped: 0, visibility: "public",
+      },
+      ref: "https://github.com/fork-acct/agent-identity/commit/m1",
+    }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      op: "merge_base", owner: "fork-acct", outcome: "ok", branch: "feat",
+      base: "critical-labs/agent-identity:main", pullRequest: 7,
+    }));
+  });
+
+  it("projects the event publicly like a commit: fork repo, branch and sha only", async () => {
+    const ledger = new FakeLedger();
+    const { deps } = makeDeps({ activity: ledger });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify(ok);
+    await app.request(path, { ...signed("POST", path, body), body });
+    const view = publicView(ledger.events, [], parseRepoAllowlist("fork-acct/*"));
+    expect(view.events).toHaveLength(1);
+    expect(view.events[0]!.detail).toEqual({
+      service: "github", repo: "fork-acct/agent-identity", branch: "feat", sha: "m1",
+    });
+  });
+
+  it("a fork-namespace denial touches NOTHING", async () => {
+    const { deps, forge, audit } = makeDeps({
+      policy: forkNamespacePolicy({ githubForkOwner: "fork-acct" }),
+    });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({ ...ok, owner: "critical-labs" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(403);
+    expect(forge.calls).toHaveLength(0);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ op: "merge_base", outcome: "denied" }));
+  });
+
+  it("400s a malformed body, writing nothing", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const { baseSha: _omit, ...noBase } = ok;
+    for (const bad of [
+      noBase,
+      { ...ok, baseSha: "main" },
+      { ...ok, baseSha: "B".repeat(40) },
+      { ...ok, headSha: "abc" },
+      { ...ok, changes: [] },
+      { ...ok, branch: "../main" },
+      { ...ok, repo: "x/../../critical-labs/agent-identity" },
+      { ...ok, base: "a..b" },
+      { ...ok, message: "" },
+      { ...ok, resolved: ["ok", "evil\nSigned-off-by: someone"] },
+      { ...ok, resolved: "a.ts" },
+    ]) {
+      const bb = JSON.stringify(bad);
+      const res = await app.request(path, { ...signed("POST", path, bb), body: bb });
+      expect(res.status, bb).toBe(400);
+    }
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("passes a moved base through as a 409 the agent can act on", async () => {
+    const { deps, forge } = makeDeps();
+    forge.failWith = new ForgeError("non_fast_forward", "the base moved: fetch, merge again, and retry", 409);
+    const app = createProxyApp(deps);
+    const body = JSON.stringify(ok);
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "non_fast_forward", detail: expect.stringContaining("retry") });
   });
 });
 

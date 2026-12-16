@@ -10,6 +10,7 @@ import {
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
   type Keypair, type OutboundMode, type OutboundResult,
   type PrResult, type PrSpec, type PrUpdateSpec,
+  type MergeBaseResult, type MergeBaseSpec,
   type RegisterResponse, type RepoInfo, type RepoRef, type SyncResult,
 } from "@agent-identity/shared";
 
@@ -38,6 +39,7 @@ export interface AgentClientLike {
   forgeComment(service: string, ref: RepoRef, issue: number, body: string): Promise<CommentResult>;
   forgeFork(service: string, ref: RepoRef): Promise<ForkResult>;
   forgeSync(service: string, ref: RepoRef, branch?: string): Promise<SyncResult>;
+  forgeMergeBase(service: string, ref: RepoRef, spec: MergeBaseSpec): Promise<MergeBaseResult>;
   forgeProvision(service: string): Promise<ForgeProvisionResult>;
 }
 

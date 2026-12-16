@@ -1,10 +1,13 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
-  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
-  RepoInfo, RepoRef, RepoVisibility, SyncResult,
+  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, MergeBaseResult, MergeBaseSpec,
+  PrResult, PrSpec, PrUpdateSpec, RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 import { canonicalCommitObject } from "./commit-object.js";
 import { appliedWarning, matchLabels } from "./issue-labels.js";
+import {
+  COMPARE_FILES_CAP, droppedPaths, mergeMessage, workflowPaths, type CompareFile,
+} from "./merge-base.js";
 import { withProxyFooters } from "./pr-footers.js";
 import {
   ForgeError, type Author, type CredentialStore, type Forge,
@@ -188,6 +191,9 @@ export class GithubForge implements Forge {
     r: string, branch: string, message: string,
     entries: { path: string; content?: string; sha?: string | null }[],
     actor: Author,
+    // A merge (#156) names its parents and base tree; the branch is not read
+    // or auto-created, and the tree is built on the base, not the branch.
+    merge?: { parents: string[]; baseTree: string },
   ): Promise<CommitResult> {
     // Resolve the signer FIRST: a partially-configured signer fails closed
     // (throws), and doing it before any upstream call guarantees a
@@ -195,14 +201,14 @@ export class GithubForge implements Forge {
     // move. When signing is off this returns undefined (unsigned, as before).
     const signer = await this.opts.credentials.resolveCommitSigner("github", actor.name);
 
-    const headSha = await this.resolveBranchHead(r, branch, actor.name);
-    const baseCommit = await this.gh<{ tree: { sha: string } }>(
-      "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true);
+    const headSha = merge?.parents[0] ?? await this.resolveBranchHead(r, branch, actor.name);
+    const baseTree = merge?.baseTree ?? (await this.gh<{ tree: { sha: string } }>(
+      "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true)).tree.sha;
     const tree = await this.gh<{ sha: string }>("POST", `${r}/git/trees`, actor.name, {
-      base_tree: baseCommit.tree.sha,
+      base_tree: baseTree,
       tree: entries.map((e) => GithubForge.entry(e)),
     }, true);
-    const parents = [headSha];
+    const parents = merge?.parents ?? [headSha];
     const author: Author = { name: actor.name, email: actor.email };
     // Baseline (unsigned) body: author is the acting identity, committer is
     // left to the commit-path token's account. Unchanged when no signer is
@@ -479,6 +485,144 @@ export class GithubForge implements Forge {
       }
       throw err;
     }
+  }
+
+  /** forge_merge_base (#156): a real two-parent merge commit on a PR branch
+   *  of the identity's FORK. The proxy policy has pinned `ref` to the fork
+   *  namespace before this runs. Neither parent is the caller's choice:
+   *  the first is the branch's current head on the fork, the second the
+   *  current head of the base branch of the open PR from this branch on the
+   *  fork's parent repo. The caller's `baseSha` (and optional `headSha`) only
+   *  pin what it merged against, and a mismatch is refused. Every refusal
+   *  comes from a read, before the first write; the writes are the tree, the
+   *  commit (both via commitTree's signing path) and a `force: false` ref
+   *  update, so a push that lands meanwhile fails instead of being merged
+   *  over. */
+  async mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author): Promise<MergeBaseResult> {
+    const r = this.repoPath(ref);
+    // A partial signer config must fail before any upstream call at all.
+    await this.opts.credentials.resolveCommitSigner("github", actor.name);
+    const name = `${ref.owner}/${ref.name}@${spec.branch}`;
+    const refuse = (why: string) => new ForgeError("invalid", `cannot merge the base into ${name}: ${why}`, 422);
+    const moved = (what: string, pinned: string, now: string) => new ForgeError("non_fast_forward",
+      `${what} moved: you merged against ${pinned} but it is now ${now}; `
+      + "fetch, merge again, and retry", 409);
+
+    // The upstream is whatever GitHub says the fork's parent is.
+    const repo = await this.gh<{ parent?: { owner: { login: string }; name: string } }>(
+      "GET", r, actor.name);
+    if (!repo.parent) throw refuse(`${ref.owner}/${ref.name} is not a fork`);
+    const parent: RepoRef = { owner: repo.parent.owner.login, name: repo.parent.name };
+    const p = this.repoPath(parent);
+    const head = encodeURIComponent(`${ref.owner}:${spec.branch}`);
+    const pulls = (await this.gh<{ number: number; base: { ref: string } }[]>(
+      "GET", `${p}/pulls?head=${head}&state=open&per_page=100`, actor.name))
+      .filter((pr) => spec.base === undefined || pr.base.ref === spec.base);
+    if (pulls.length === 0) {
+      throw refuse(`no open pull request from ${ref.owner}:${spec.branch} into `
+        + `${parent.owner}/${parent.name}${spec.base !== undefined ? `@${spec.base}` : ""}`);
+    }
+    const bases = [...new Set(pulls.map((pr) => pr.base.ref))];
+    if (bases.length > 1) {
+      throw refuse(`open pull requests from this branch target several bases (${bases.join(", ")}); `
+        + "pass base to pick one");
+    }
+    const pr = pulls[0]!;
+    const baseLabel = `${parent.owner}/${parent.name}:${pr.base.ref}`;
+    const baseHead = (await this.gh<{ object: { sha: string } }>(
+      "GET", `${p}/git/ref/heads/${encodeURIComponent(pr.base.ref)}`, actor.name)).object.sha;
+    if (spec.baseSha !== baseHead) throw moved(`the base ${baseLabel}`, spec.baseSha, baseHead);
+
+    let headSha: string;
+    try {
+      headSha = (await this.gh<{ object: { sha: string } }>(
+        "GET", `${r}/git/ref/heads/${encodeURIComponent(spec.branch)}`, actor.name, undefined, true)).object.sha;
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") throw refuse("the branch does not exist on the fork");
+      throw err;
+    }
+    if (spec.headSha !== undefined && spec.headSha !== headSha) throw moved(name, spec.headSha, headSha);
+
+    // The base head must be reachable from the fork for the tree and commit
+    // to reference it. GitHub serves objects across a fork network, so this
+    // normally holds; when it does not, a sync of the fork's base branch
+    // brings the commit in.
+    let baseTree: string;
+    try {
+      baseTree = (await this.gh<{ tree: { sha: string } }>(
+        "GET", `${r}/git/commits/${baseHead}`, actor.name, undefined, true)).tree.sha;
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") {
+        throw refuse(`the base head ${baseHead} is not reachable from the fork; run forge_sync on `
+          + `${ref.owner}/${ref.name} branch ${pr.base.ref}, then retry`);
+      }
+      throw err;
+    }
+
+    // base...head: ahead_by = the branch's own commits, behind_by = base
+    // commits the branch lacks; files = the PR's own changes.
+    const own = await this.gh<{
+      ahead_by: number; behind_by: number; merge_base_commit: { sha: string }; files?: CompareFile[];
+    }>("GET", `${r}/compare/${baseHead}...${headSha}`, actor.name);
+    if (own.behind_by === 0) throw refuse(`it is already up to date with ${baseLabel}`);
+    if (own.ahead_by === 0) {
+      throw refuse(`the branch has no commits of its own beyond ${baseLabel}; nothing to merge`);
+    }
+    const theirs = await this.gh<{ files?: CompareFile[] }>(
+      "GET", `${r}/compare/${own.merge_base_commit.sha}...${baseHead}`, actor.name);
+    const prFiles = own.files ?? [];
+    const baseFiles = theirs.files ?? [];
+    const resolved = spec.resolved ?? [];
+    const dropped = droppedPaths(prFiles, baseFiles,
+      new Set(spec.changes.map((c) => c.path)), new Set(resolved));
+    const workflows = workflowPaths(baseFiles);
+
+    const entries = spec.changes.map((c) => {
+      if ("deleted" in c) return { path: c.path, sha: null };
+      if ("blobSha" in c) return { path: c.path, sha: c.blobSha };
+      return { path: c.path, content: c.content };
+    });
+    const message = mergeMessage(
+      spec.message ?? `Merge ${parent.owner}/${parent.name}@${pr.base.ref} into ${spec.branch}`, resolved);
+    let commit: CommitResult;
+    try {
+      commit = await this.commitTree(r, spec.branch, message, entries, actor,
+        { parents: [headSha, baseHead], baseTree });
+    } catch (err) {
+      // GitHub's refusal of a workflow change arrives as a 403, 404 or 422
+      // whose text varies by credential type; with workflow files in the
+      // base side, say what it means. A real non-fast-forward, rate limit or
+      // bad credential keeps its own meaning.
+      if (workflows.length > 0 && err instanceof ForgeError
+        && (err.kind === "forbidden" || err.kind === "not_found" || err.kind === "invalid")) {
+        throw new ForgeError("forbidden",
+          `github refused the merge into ${name}: it brings in base changes to `
+          + `${workflows.join(", ")}, and the commit credential lacks the workflow permission. `
+          + "The operator must grant it (GitHub App: Workflows read/write; PAT: workflow scope); "
+          + "the proxy cannot work around this", err.upstream);
+      }
+      throw err;
+    }
+    // Read back what the forge recorded, so the caller compares its local
+    // tree against the forge's word, not the proxy's.
+    const written = await this.gh<{ tree: { sha: string }; parents: { sha: string }[] }>(
+      "GET", `${r}/git/commits/${commit.sha}`, actor.name, undefined, true);
+
+    const warnings: string[] = [];
+    if (dropped.length > 0) {
+      warnings.push(`${dropped.length} path(s) the pull request changed now carry the base's version `
+        + `in the merge (${dropped.join(", ")}); if that was not intended, deliver them again`);
+    }
+    if (prFiles.length >= COMPARE_FILES_CAP || baseFiles.length >= COMPARE_FILES_CAP) {
+      warnings.push(`the dropped-change check is partial: GitHub lists at most ${COMPARE_FILES_CAP} `
+        + "files per compare; check the pull request's file list");
+    }
+    return {
+      sha: commit.sha, url: commit.url,
+      parents: written.parents.map((x) => x.sha), treeSha: written.tree.sha,
+      base: baseLabel, pullRequest: pr.number, droppedPaths: dropped,
+      ...(warnings.length > 0 ? { warning: warnings.join("; ") } : {}),
+    };
   }
 
   async repoVisibility(ref: RepoRef, actor: Author): Promise<RepoVisibility> {

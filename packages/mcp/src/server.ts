@@ -301,5 +301,25 @@ server.registerTool(
   async (args) => json(await tools.forgeSync(args)),
 );
 
+server.registerTool(
+  "forge_merge_base",
+  {
+    description: "Bring a pull request branch on your fork up to date with its base when they conflict, as ONE real two-parent merge commit authored as this session's identity (no force, no rebase: reviews and CI history stay on the PR). First merge the base locally in `dir` and commit the merge (resolve conflicts, clean tracked tree). `base` is the git rev in `dir` of the base head you merged (e.g. upstream/main); the tool diffs base..HEAD and sends those files. The proxy derives both parents itself: the branch's current head on the fork, and the current head of the base branch of the open PR from this branch. It refuses, before writing anything, when the base moved since you merged (fetch, merge again), when `headSha` is given and the branch moved, when the branch is already up to date, has no own commits or has no open PR (`baseBranch` picks one when several), or when the base head is not reachable from the fork (run forge_sync on the fork's base branch). List files you resolved by hand in `resolved`; each becomes a `Resolved-by-hand:` trailer. The result returns both parents, the forge's treeSha, treeMatchesLocal (vs local HEAD^{tree}), and droppedPaths: PR changes the merge no longer carries because you neither sent them nor listed them in resolved, and the base's version differs. owner is the FORK owner. GitHub only. service defaults to github.",
+    inputSchema: {
+      service: z.string().optional(),
+      owner: z.string(),
+      repo: z.string(),
+      dir: z.string(),
+      base: z.string(),
+      branch: z.string(),
+      baseBranch: z.string().optional(),
+      headSha: z.string().optional(),
+      message: z.string().optional(),
+      resolved: z.array(z.string()).optional(),
+    },
+  },
+  async (args) => json(await tools.forgeMergeBase(args)),
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);

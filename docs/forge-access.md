@@ -15,6 +15,9 @@ Ed25519 identity, and it holds the forge credentials server-side and executes
 - **`forge_fork`** — fork a source repo into the agent's own namespace.
 - **`forge_sync`** — fast-forward a branch of the agent's fork to its
   upstream (GitHub). Never creates a commit.
+- **`forge_merge_base`** — bring a pull request branch on the fork up to
+  date with its base when they conflict, as one two-parent merge commit
+  (GitHub). See [below](#bringing-a-pull-request-up-to-date).
 - **`forge_commit`** — create a commit. Authorship is set server-side to the
   calling identity; the request carries no author field, so it cannot be
   forged.
@@ -68,7 +71,7 @@ assignees, or a milestone needs triage access there: without it GitHub
 `warning` in the result.
 
 "No write to source" (for repo content) is enforced by a deterministic proxy
-policy that refuses any commit, blob, or sync whose target isn't the
+policy that refuses any commit, blob, sync, or merge whose target isn't the
 identity's fork namespace (it *won't*). Ideally the credential is also
 scoped so it *cannot* write upstream content — but once the GitHub
 credential is granted Issues: write on source repos (above), and especially
@@ -99,6 +102,57 @@ level); `merge` is kept in the type only so that, should a commit land
 between the check and the sync, the ledger records the merge GitHub made
 rather than hides it. GitLab has no equivalent and needs none: each identity
 forks into its own namespace, so a stale GitLab fork is simply re-forked.
+
+## Bringing a pull request up to date
+
+A pull request branch that conflicts with its base cannot be fixed with
+`forge_sync` (it refuses any branch that is ahead, and every PR branch is)
+or with another `forge_deliver` (a single-parent commit leaves the merge base
+where it was, so the conflicts stay). **`forge_merge_base`** writes the merge
+commit the agent made locally, as the agent, with no force-push:
+
+1. In its worktree, the agent merges the base head into the PR branch,
+   resolves the conflicts and commits the merge.
+2. It calls `forge_merge_base` with `dir`, `base` (the git rev of the base
+   head it merged, such as `upstream/main`), the fork `owner`/`repo` and the
+   PR `branch`. The tool diffs `base..HEAD` and streams those files, as
+   `forge_deliver` does.
+3. The proxy derives both parents itself: the first is the branch's current
+   head on the fork, and the second is the current head of the base branch
+   of the open pull request from that branch on the fork's parent. The tree
+   is the base head's tree plus the agent's files.
+
+Every refusal comes before anything is written:
+
+- The target is outside the fork namespace. The op is fork-pinned like a
+  commit.
+- The base moved since the agent merged. The agent fetches, merges again and
+  retries.
+- The branch moved, when the agent pinned `headSha`.
+- The repo is not a fork, or no open pull request leaves the branch.
+- The branch is already up to date, or has no commits of its own.
+- The base head is not reachable from the fork. Run `forge_sync` on the
+  fork's base branch, then retry.
+
+The ref update is never forced, so a push that lands at the same moment
+fails instead of being merged over. Files listed in `resolved` are recorded
+as `Resolved-by-hand: <path>` trailers.
+
+The result returns both parents and the forge's `treeSha`. The MCP tool
+compares that tree with the local `HEAD^{tree}` and sets `treeMatchesLocal`.
+It also returns `droppedPaths`: changes the pull request made that the merge
+no longer carries, because the agent did not send them and the base's version
+differs. Each one is either a deliberate "take theirs", which belongs in
+`resolved`, or a mistake to deliver again. GitHub lists at most 300 files per
+compare; on larger diffs the result says the check was partial.
+
+Two limits apply:
+
+- **Workflow files.** If the base side changed files under
+  `.github/workflows/`, GitHub refuses the write unless the commit
+  credential has the workflow permission. The error says so; the operator
+  grants it, because the proxy cannot work around it.
+- **GitLab** is not supported yet and is refused before any call.
 
 ## Why GitLab beats GitHub for agents
 

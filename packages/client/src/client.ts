@@ -3,7 +3,7 @@ import {
   type AgentStatusView, type BlobResult, type CommentResult, type CommitChangesSpec,
   type CommitResult, type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
-  type Keypair, type OutboundMode, type OutboundResult,
+  type Keypair, type MergeBaseResult, type MergeBaseSpec, type OutboundMode, type OutboundResult,
   type PrResult, type PrSpec, type PrUpdateSpec,
   type RegisterResponse, type RepoInfo, type RepoRef, type SyncResult,
 } from "@agent-identity/shared";
@@ -220,6 +220,37 @@ export class AgentIdentityClient {
   forgeSync(service: string, ref: RepoRef, branch?: string): Promise<SyncResult> {
     return this.request("POST", `/forge/${service}/sync`,
       JSON.stringify({ owner: ref.owner, repo: ref.name, ...(branch !== undefined ? { branch } : {}) }));
+  }
+
+  /** Bring a PR branch of the agent's FORK up to date with its base by one
+   *  two-parent merge commit (#156). The proxy derives both parents; `spec`
+   *  pins what the caller merged against. A proxy older than this route
+   *  answers a bare 404, which is reported as such rather than as "not
+   *  found"; a success without the confirming `parents`/`treeSha` fields is
+   *  refused, so a proxy that did something else never reads as success. */
+  async forgeMergeBase(service: string, ref: RepoRef, spec: MergeBaseSpec): Promise<MergeBaseResult> {
+    let r: MergeBaseResult;
+    try {
+      r = await this.request<MergeBaseResult>("POST", `/forge/${service}/merge-base`,
+        JSON.stringify({ owner: ref.owner, repo: ref.name, ...spec }));
+    } catch (err) {
+      const m = /^API 404: ([\s\S]*)$/.exec((err as Error).message);
+      // A route's own 404 is JSON with an `error`; an unknown route is not.
+      let routeError = false;
+      try {
+        routeError = m !== null && typeof JSON.parse(m[1]!)?.error === "string";
+      } catch { /* not JSON: the route is missing */ }
+      if (m && !routeError) {
+        throw new Error(`the forge proxy does not support forge_merge_base (POST /forge/${service}/merge-base `
+          + "answered 404): it predates the tool; ask the operator to deploy a newer proxy");
+      }
+      throw err;
+    }
+    if (!Array.isArray(r.parents) || r.parents.length !== 2 || typeof r.treeSha !== "string") {
+      throw new Error("the forge proxy answered forge_merge_base without parents and treeSha; "
+        + "it did not confirm a two-parent merge, so treat the branch as unverified and check it on the forge");
+    }
+    return r;
   }
 
   forgeProvision(service: string): Promise<ForgeProvisionResult> {

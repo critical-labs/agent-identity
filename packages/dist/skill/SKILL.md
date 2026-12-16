@@ -130,8 +130,9 @@ capability (`github` or `gitlab`), these tools work: `forge_repo` (default
 branch + head sha), `forge_fork` (fork a source repo into your own
 namespace — returns the fork's owner/repo), `forge_sync` (fast-forward a
 branch of your fork from its upstream so a PR gets a fresh base; GitHub),
-`forge_commit` (create a commit; authorship is set server-side to YOUR
-identity), `forge_open_pr`, `forge_comment` (both append an attribution
+`forge_merge_base` (bring a conflicting PR branch up to date with its
+base as one merge commit — see below), `forge_commit` (create a commit;
+authorship is set server-side to YOUR identity), `forge_open_pr`, `forge_comment` (both append an attribution
 footer), `forge_update_pr` (edit the title or body of a PR your account
 opened; the proxy carries the attribution footers forward and refuses any
 other author's PR), `forge_open_issue` / `forge_update_issue` (file an
@@ -151,6 +152,16 @@ commit: a `fork_diverged` error means that branch is ahead of upstream by
 any commit, conflicting or not, and the proxy refused to sync it — use a
 new branch instead. The result's `mergeType` is `fast-forward` (moved) or
 `none` (already level; not a failure).
+When an open PR's branch **conflicts with its base**, do not open a new
+PR: merge the base locally, resolve the conflicts, commit the merge, and
+call `forge_merge_base` (`dir` = your worktree, `base` = the base head you
+merged, e.g. `upstream/main`, `branch` = the PR branch, `owner` = the fork
+owner; list files you resolved by hand in `resolved`). It writes one
+two-parent merge commit, so reviews and CI history stay on the PR. A 409
+means the base or the branch moved: fetch, merge again, retry. Check
+`treeMatchesLocal` is true and `droppedPaths` is empty (or only lists
+files you meant to take from the base); if base changes touch
+`.github/workflows/` and the write is refused, tell the human.
 `service` defaults to `"github"` (`forge_provision` defaults to
 `"gitlab"`). A `missing_capability` error means this identity is not
 onboarded; a `not_provisioned` error on gitlab means call `forge_provision`

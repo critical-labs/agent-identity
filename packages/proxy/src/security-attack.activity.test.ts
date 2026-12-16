@@ -73,6 +73,13 @@ class RealisticForge implements Forge {
     assertValidRefname(branch);
     return { mergeType: "fast-forward" as const, baseBranch: "critical-labs:main", message: "ok" };
   }
+  async mergeBase(_ref: RepoRef, spec: { branch: string; baseSha: string }, _actor: Author) {
+    assertValidRefname(spec.branch);
+    return {
+      sha: "m1", url: "https://forge/m1", parents: ["h", spec.baseSha], treeSha: "t",
+      base: "critical-labs/core:main", pullRequest: 7, droppedPaths: [],
+    };
+  }
   async repoVisibility(_ref: RepoRef, _actor: Author) {
     return "public" as const;
   }

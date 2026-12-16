@@ -172,6 +172,47 @@ describe("streaming commit path (#118) — a rejected target creates NOTHING", (
   });
 });
 
+describe("merge-base (#156): a rejected target creates NOTHING", () => {
+  const path = "/forge/github/merge-base";
+  const mb = (body: Record<string, unknown>) => JSON.stringify({
+    branch: "feat", baseSha: "b".repeat(40), changes: [{ path: "f", blobSha: "b1" }], ...body,
+  });
+
+  it("denies a merge aimed at the source repo before any upstream request", async () => {
+    const net = githubNet();
+    const app = makeApp(net.fn);
+    const body = mb({ owner: "critical-labs", repo: "agent-identity" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toBe("denied");
+    expect(net.fn).not.toHaveBeenCalled();
+  });
+
+  it("400s a repo or branch that dot-segments out of the fork, with no upstream request", async () => {
+    const net = githubNet();
+    const app = makeApp(net.fn);
+    for (const body of [
+      mb({ owner: "fork-acct", repo: "proxy-target/../../critical-labs/agent-identity" }),
+      mb({ owner: "fork-acct", repo: "proxy-target", branch: "../../../../critical-labs/agent-identity/git/refs/heads/main" }),
+      mb({ owner: "fork-acct", repo: "proxy-target", base: "../../main" }),
+    ]) {
+      const res = await app.request(path, { ...signed("POST", path, body), body });
+      expect(res.status, body).toBe(400);
+    }
+    expect(net.fn).not.toHaveBeenCalled();
+  });
+
+  it("an allowed fork that is not a fork writes nothing (refused on the first read)", async () => {
+    const net = githubNet();
+    const app = makeApp(net.fn);
+    const body = mb({ owner: "fork-acct", repo: "proxy-target" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(400);
+    expect((await res.json()).detail).toMatch(/not a fork/);
+    expect(net.writes).toEqual([]);
+  });
+});
+
 describe("GithubForge path pinning (defense in depth below app validation)", () => {
   const spec = { branch: "b", message: "m", files: [{ path: "f", content: "x" }] };
 
