@@ -1,6 +1,9 @@
 import { canonicalString, generateKeypair, sign } from "@agent-identity/shared";
+import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApp, type Deps } from "./app.js";
+import { AgentsRepo } from "./db/agents.js";
 import { InvalidCursorError } from "./db/emails.js";
 import type { NoncesRepo } from "./db/nonces.js";
 
@@ -197,6 +200,74 @@ describe("app", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ agentId: "482913", address: "482913@d", capabilities: [] });
     expect(deps.activity.putEvent).not.toHaveBeenCalled();
+  });
+
+  describe("POST /register is idempotent over HTTP (#7)", () => {
+    // The real AgentsRepo over an in-memory table that keeps DynamoDB's
+    // all-or-nothing attribute_not_exists rule, so these pin the route AND the
+    // repo path it relies on: a second call with the same key must come back
+    // 200 with the same identity, never 4xx/5xx and never a second identity.
+    function realRepoDeps() {
+      const items = new Map<string, Record<string, unknown>>();
+      const key = (k: { PK: unknown; SK: unknown }) => `${String(k.PK)}|${String(k.SK)}`;
+      items.set(key({ PK: `FLEET#${createHash("sha256").update("fk").digest("hex")}`, SK: "FLEET" }),
+        { PK: "FLEET", SK: "FLEET" });
+      let transactions = 0;
+      const ddb = {
+        async send(cmd: unknown) {
+          await Promise.resolve(); // yield, so concurrent requests interleave
+          if (cmd instanceof GetCommand) {
+            const k = cmd.input.Key as { PK: unknown; SK: unknown };
+            return { Item: items.get(key(k)) };
+          }
+          if (cmd instanceof TransactWriteCommand) {
+            transactions++;
+            const puts = (cmd.input.TransactItems ?? []).map((t) => t.Put!.Item as { PK: unknown; SK: unknown });
+            if (puts.some((it) => items.has(key(it)))) {
+              throw Object.assign(new Error("conditional check failed"),
+                { name: "TransactionCanceledException" });
+            }
+            for (const it of puts) items.set(key(it), it);
+            return {};
+          }
+          throw new Error(`unexpected command ${(cmd as object).constructor.name}`);
+        },
+      };
+      const deps = makeDeps({ autoCapabilities: ["github"] });
+      deps.agents = new AgentsRepo(ddb as never, "tbl", "agents.example.com");
+      return { deps, transactions: () => transactions };
+    }
+
+    async function registerOnce(app: ReturnType<typeof createApp>) {
+      const req = signed("POST", "/register", JSON.stringify({ requestedCapabilities: ["github"] }));
+      const res = await app.request("/register", { ...req, headers: { ...req.headers, "x-fleet-key": "fk" } });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    }
+
+    it("two signed calls in turn both return 200 with identical bodies", async () => {
+      const { deps, transactions } = realRepoDeps();
+      const app = createApp(deps);
+      const first = await registerOnce(app);
+      const second = await registerOnce(app);
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(first.body).toMatchObject({ address: `${String(first.body.agentId)}@agents.example.com` });
+      expect(second.body).toEqual(first.body);
+      expect(transactions()).toBe(1);
+      expect(deps.activity.putEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("two concurrent calls both return 200 with identical bodies (the loser reads the winner)", async () => {
+      const { deps, transactions } = realRepoDeps();
+      const app = createApp(deps);
+      const [a, b] = await Promise.all([registerOnce(app), registerOnce(app)]);
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      expect(b.body).toEqual(a.body);
+      // Both passed the pre-check, so both tried to write; one transaction lost.
+      expect(transactions()).toBe(2);
+      expect(deps.activity.putEvent).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("GET /me returns caller identity", async () => {
