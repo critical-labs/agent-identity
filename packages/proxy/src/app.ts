@@ -3,7 +3,7 @@ import {
 } from "@agent-identity/api";
 import {
   sanitizeAttestedEvent,
-  type ActivityEvent, type CommitChange, type IssueSpec, type IssueUpdateSpec,
+  type ActivityEvent, type CommitChange, type ForgeFile, type IssueSpec, type IssueUpdateSpec,
   type RepoRef, type RepoVisibility,
 } from "@agent-identity/shared";
 import type { Context } from "hono";
@@ -167,10 +167,14 @@ export function createProxyApp(deps: ProxyDeps): Hono {
   const isBranch = (v: unknown): v is string =>
     isStr(v) && !v.includes("..") && !/[\\\u0000-\u001f\u007f]/.test(v) &&
     v.split("/").every((s) => s.length > 0 && s !== ".");
-  const isFiles = (v: unknown): v is { path: string; content: string }[] =>
+  // A file mode, when given, is a regular file's (#157). Symlinks (120000),
+  // submodules (160000) and anything else are refused before any write.
+  const isMode = (v: unknown): boolean => v === undefined || v === "100644" || v === "100755";
+  const isFiles = (v: unknown): v is ForgeFile[] =>
     Array.isArray(v) && v.length > 0 &&
     v.every((f) => isStr((f as { path?: unknown }).path) &&
-      typeof (f as { content?: unknown }).content === "string");
+      typeof (f as { content?: unknown }).content === "string" &&
+      isMode((f as { mode?: unknown }).mode));
   // A change is A/M (a pre-uploaded blobSha OR inline content) or a deletion.
   // File paths ride in the JSON body (tree entries / gitlab actions), never a
   // URL path, so the #94 owner/repo/branch URL hardening does not apply to
@@ -179,7 +183,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     Array.isArray(v) && v.length > 0 &&
     v.every((c) => {
       const o = c as Record<string, unknown>;
-      if (!isStr(o.path)) return false;
+      if (!isStr(o.path) || !isMode(o.mode)) return false;
       if (o.deleted === true) return true;
       if (typeof o.blobSha === "string" && o.blobSha.length > 0) return true;
       return typeof o.content === "string";
@@ -199,7 +203,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       { owner: b.owner as string, name: b.repo as string },
       {
         branch: b.branch as string, message: b.message as string,
-        files: b.files as { path: string; content: string }[],
+        files: b.files as ForgeFile[],
       },
       g.actor,
     ), async (r) => ({

@@ -100,6 +100,34 @@ between the check and the sync, the ledger records the merge GitHub made
 rather than hides it. GitLab has no equivalent and needs none: each identity
 forks into its own namespace, so a stale GitLab fork is simply re-forked.
 
+## File modes
+
+Forge commits write regular files only, as `100644` or `100755`; the proxy
+refuses a symlink (`120000`) or a submodule (`160000`) before any write.
+
+- **`forge_deliver`** reads each added or modified file's mode from the
+  local branch (`git diff --raw base..HEAD`) and sends it with the file, so
+  an executable script lands as `100755`. A change of mode alone, with the
+  same content, is delivered too. A path that is a symlink or submodule in
+  the local branch is refused before any file is read or uploaded.
+- **The proxy** resolves each written file's mode as: the `mode` the request
+  gives, else the path's current mode on the branch, else `100644` for a
+  new path. So editing an executable file keeps it executable even when the
+  client sends no mode. A path that is currently a symlink, submodule or
+  directory on the branch is refused before any tree, commit or ref write.
+  If the proxy cannot tell a path's current mode (GitHub truncated the tree
+  listing, or a GitLab directory is too large to list), it refuses rather
+  than guess `100644`.
+- **The result** carries `modeChanges`: every path whose mode the commit
+  changed, as `{path, from, to}` (`from` is `null` for a new path; a new
+  `100644` file is not listed). A proxy that predates modes returns no
+  `modeChanges` and writes every file as `100644`. When the client asked
+  for a `100755` file and got no `modeChanges`, it adds a `warning` to the
+  result naming those files instead of reporting plain success.
+- **GitLab:** a new executable file is a `create` action with
+  `execute_filemode: true`; a mode change on an existing file is an
+  `update` plus a `chmod` action for the same path.
+
 ## Why GitLab beats GitHub for agents
 
 Both forges work through the same proxy port, but GitLab fits autonomous agents

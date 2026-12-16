@@ -526,12 +526,16 @@ describe("forge_deliver (#118)", () => {
   const gitWith = (isRepo: string, diff: string) =>
     vi.fn(async (args: string[]) =>
       args[0] === "rev-parse" ? isRepo : diff);
+  // `git diff --raw -z` records: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0".
+  const raw = (...rows: [string, string, string, string][]) => rows.map(([st, from, to, path]) =>
+    `:${from} ${to} ${"a".repeat(40)} ${"b".repeat(40)} ${st}\0${path}\0`).join("");
 
   it("computes the A/M/D set from git diff and streams each into one commit (github)", async () => {
     const forgePutBlob = vi.fn(async (_s, _r, _c) => ({ sha: `blob-${forgePutBlob.mock.calls.length}` }));
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c9", url: "https://forge/c9" }));
-    const git = gitWith("true\n",
-      "A\tadded.ts\nM\tchanged/mod.ts\nD\tremoved.ts\nT\ttypechg.ts\n");
+    const git = gitWith("true\n", raw(
+      ["A", "000000", "100644", "added.ts"], ["M", "100644", "100644", "changed/mod.ts"],
+      ["D", "100644", "000000", "removed.ts"], ["T", "120000", "100644", "typechg.ts"]));
     const e = env({ git });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), e);
     const res = await tools.forgeDeliver({
@@ -541,7 +545,7 @@ describe("forge_deliver (#118)", () => {
     // dir resolved inside cwd; diff run against base..HEAD
     expect(e.resolvePath).toHaveBeenCalledWith("/work", "sub/worktree");
     expect(git).toHaveBeenCalledWith(
-      ["diff", "--name-status", "--no-renames", "main..HEAD"], "/work/sub/worktree");
+      ["diff", "--raw", "--no-renames", "-z", "main..HEAD"], "/work/sub/worktree");
     // three files read (A, M, T), one delete
     expect(forgePutBlob).toHaveBeenCalledTimes(3);
     const [, ref, spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, {
@@ -549,10 +553,10 @@ describe("forge_deliver (#118)", () => {
     }];
     expect(ref).toEqual({ owner: "fork", name: "r" });
     expect(spec.changes).toEqual([
-      { path: "added.ts", blobSha: "blob-1" },
-      { path: "changed/mod.ts", blobSha: "blob-2" },
+      { path: "added.ts", blobSha: "blob-1", mode: "100644" },
+      { path: "changed/mod.ts", blobSha: "blob-2", mode: "100644" },
       { path: "removed.ts", deleted: true },
-      { path: "typechg.ts", blobSha: "blob-3" },
+      { path: "typechg.ts", blobSha: "blob-3", mode: "100644" },
     ]);
     // the modified file's bytes were read from inside the resolved repo dir,
     // through the one-shot resolve+read choke point
@@ -562,7 +566,8 @@ describe("forge_deliver (#118)", () => {
   it("streams gitlab deliveries as inline base64 with no blob uploads", async () => {
     const forgePutBlob = vi.fn();
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u" }));
-    const git = gitWith("true\n", "A\tnew.txt\nD\tgone.txt\n");
+    const git = gitWith("true\n", raw(
+      ["A", "000000", "100755", "new.txt"], ["D", "100644", "000000", "gone.txt"]));
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), env({ git }));
     await tools.forgeDeliver({
       service: "gitlab", owner: "agent-1", repo: "r", dir: ".", base: "main", branch: "b", message: "m",
@@ -572,7 +577,7 @@ describe("forge_deliver (#118)", () => {
       changes: unknown[];
     }];
     expect(spec.changes).toEqual([
-      { path: "new.txt", content: b64("BYTES(/work/./new.txt)") },
+      { path: "new.txt", content: b64("BYTES(/work/./new.txt)"), mode: "100755" },
       { path: "gone.txt", deleted: true },
     ]);
   });
@@ -580,7 +585,8 @@ describe("forge_deliver (#118)", () => {
   it("delivers a large change set as many blob uploads but a single commit", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "b" }));
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u" }));
-    const diff = Array.from({ length: 60 }, (_, i) => `A\tf${i}.bin`).join("\n") + "\n";
+    const diff = raw(...Array.from({ length: 60 }, (_, i) =>
+      ["A", "000000", "100644", `f${i}.bin`] as [string, string, string, string]));
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }),
       env({ git: gitWith("true\n", diff) }));
     await tools.forgeDeliver({
@@ -604,7 +610,7 @@ describe("forge_deliver (#118)", () => {
   it("errors when there are no changes between base and HEAD", async () => {
     const forgeCommitChanges = vi.fn();
     const tools = makeTools(managerWith({ forgeCommitChanges }),
-      env({ git: gitWith("true\n", "\n") }));
+      env({ git: gitWith("true\n", "") }));
     const res = await tools.forgeDeliver({
       owner: "fork", repo: "r", dir: ".", base: "main", branch: "b", message: "m",
     });

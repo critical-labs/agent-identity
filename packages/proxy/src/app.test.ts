@@ -1055,3 +1055,46 @@ describe("policy enforcement", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("file modes on the commit routes (#157)", () => {
+  const send = async (path: string, payload: unknown) => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const b = JSON.stringify(payload);
+    const res = await app.request(path, { ...signed("POST", path, b), body: b });
+    return { res, forge };
+  };
+  const target = { owner: "o", repo: "r", branch: "b", message: "m" };
+
+  it("passes a regular-file mode through to the adapter on both routes", async () => {
+    const a = await send("/forge/github/commit", {
+      ...target, files: [{ path: "x.sh", content: "#!/bin/sh\n", mode: "100755" }],
+    });
+    expect(a.res.status).toBe(200);
+    expect(a.forge.calls[0]![2]).toMatchObject({
+      files: [{ path: "x.sh", content: "#!/bin/sh\n", mode: "100755" }],
+    });
+    const b = await send("/forge/github/commit-changes", {
+      ...target, changes: [{ path: "x.sh", blobSha: "b1", mode: "100755" }, { path: "y", content: "y", mode: "100644" }],
+    });
+    expect(b.res.status).toBe(200);
+    expect(b.forge.calls[0]![2]).toMatchObject({
+      changes: [{ path: "x.sh", blobSha: "b1", mode: "100755" }, { path: "y", content: "y", mode: "100644" }],
+    });
+  });
+
+  it.each(["120000", "160000", "040000", "100664", "755", "", 33261, null])(
+    "400s mode %j before calling the adapter", async (mode) => {
+      const a = await send("/forge/github/commit", {
+        ...target, files: [{ path: "x", content: "x", mode }],
+      });
+      expect(a.res.status).toBe(400);
+      expect(a.forge.calls).toHaveLength(0);
+      for (const change of [{ path: "x", blobSha: "b1", mode }, { path: "x", content: "x", mode },
+        { path: "x", deleted: true, mode }]) {
+        const b = await send("/forge/github/commit-changes", { ...target, changes: [change] });
+        expect(b.res.status).toBe(400);
+        expect(b.forge.calls).toHaveLength(0);
+      }
+    });
+});

@@ -63,9 +63,15 @@ export interface RepoRef {
   name: string;
 }
 
+/** A regular file's git mode: the only modes forge commits write (#157).
+ *  Symlinks (120000) and submodules (160000) are refused, never written. */
+export type FileMode = "100644" | "100755";
+
 export interface ForgeFile {
   path: string;
   content: string;
+  /** Omitted: the path's current mode on the branch, else 100644 (#157). */
+  mode?: FileMode;
 }
 
 export interface CommitSpec {
@@ -84,8 +90,8 @@ export interface CommitSpec {
  *  GitLab always receives `content` base64-encoded (its commits API carries
  *  content inline) and never `blobSha`. */
 export type CommitChange =
-  | { path: string; blobSha: string }
-  | { path: string; content: string }
+  | { path: string; blobSha: string; mode?: FileMode }
+  | { path: string; content: string; mode?: FileMode }
   | { path: string; deleted: true };
 
 export interface CommitChangesSpec {
@@ -122,9 +128,20 @@ export interface RepoInfo {
   headSha: string;
 }
 
+/** One path whose mode the commit changed (#157); `from` is null for a new path. */
+export interface ModeChange {
+  path: string;
+  from: FileMode | null;
+  to: FileMode;
+}
+
 export interface CommitResult {
   sha: string;
   url: string;
+  /** Every path whose mode changed, new 100755 paths included. A proxy that
+   *  understands modes always sets it (possibly empty); its absence means the
+   *  proxy predates #157 and wrote every file as 100644. */
+  modeChanges?: ModeChange[];
 }
 
 /** An edit to a PR/MR the acting account opened. At least one field is

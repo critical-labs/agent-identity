@@ -55,8 +55,9 @@ describe("GitlabForge.createCommit", () => {
   it("probes file existence to choose create vs update and forces the author", async () => {
     const { fn, calls } = makeFetch({
       [`GET ${P}/repository/branches/main`]: { json: { name: "main" } },
-      [`GET ${P}/repository/files/exists.txt?ref=main`]: { json: { file_path: "exists.txt" } },
-      [`GET ${P}/repository/files/new.txt?ref=main`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/tree?ref=main&per_page=100&page=1`]: { json: [
+        { name: "exists.txt", path: "exists.txt", type: "blob", mode: "100644" },
+      ] },
       [`POST ${P}/repository/commits`]: {
         json: { id: "sha1", web_url: "https://gitlab.com/o/r/-/commit/sha1" },
       },
@@ -66,7 +67,7 @@ describe("GitlabForge.createCommit", () => {
       branch: "main", message: "m",
       files: [{ path: "exists.txt", content: "A" }, { path: "new.txt", content: "B" }],
     }, actor);
-    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1" });
+    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1", modeChanges: [] });
     const commitCall = calls.find((c) => c.url === `${P}/repository/commits`)!;
     expect(JSON.parse(commitCall.init.body as string)).toEqual({
       branch: "main", commit_message: "m",
@@ -87,14 +88,14 @@ describe("GitlabForge.createCommit branch auto-create", () => {
       [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404 Branch Not Found" } },
       [`GET ${P}`]: { json: { default_branch: "main" } },
       [`POST ${P}/repository/branches`]: { status: 201, json: { name: "feat-x" } },
-      [`GET ${P}/repository/files/a.txt?ref=feat-x`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/tree?ref=main&per_page=100&page=1`]: { json: [] },
       [`POST ${P}/repository/commits`]: {
         json: { id: "sha1", web_url: "https://gitlab.com/o/r/-/commit/sha1" },
       },
     });
     const forge = new GitlabForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
-    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1" });
+    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1", modeChanges: [] });
 
     const branchCreate = calls.findIndex((c) => c.url === `${P}/repository/branches` && c.init.method === "POST");
     expect(branchCreate).toBeGreaterThan(-1);
@@ -111,14 +112,17 @@ describe("GitlabForge.createCommit branch auto-create", () => {
       [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404 Branch Not Found" } },
       [`GET ${P}`]: { json: { default_branch: "main" } },
       [`POST ${P}/repository/branches`]: { status: 400, json: { message: "Branch already exists" } },
-      [`GET ${P}/repository/files/a.txt?ref=feat-x`]: { json: { file_path: "a.txt" } },
+      [`GET ${P}/repository/tree?ref=main&per_page=100&page=1`]: { json: [] },
+      [`GET ${P}/repository/tree?ref=feat-x&per_page=100&page=1`]: { json: [
+        { name: "a.txt", path: "a.txt", type: "blob", mode: "100644" },
+      ] },
       [`POST ${P}/repository/commits`]: {
         json: { id: "sha1", web_url: "https://gitlab.com/o/r/-/commit/sha1" },
       },
     });
     const forge = new GitlabForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
-    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1" });
+    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1", modeChanges: [] });
   });
 
   it("surfaces retryable not_found for an empty project (fresh fork still importing), writing nothing", async () => {
@@ -147,8 +151,9 @@ describe("GitlabForge.commitChanges", () => {
   it("builds create/update/delete actions with base64 content and forces the author", async () => {
     const { fn, calls } = makeFetch({
       [`GET ${P}/repository/branches/main`]: { json: { name: "main" } },
-      [`GET ${P}/repository/files/exists.txt?ref=main`]: { json: { file_path: "exists.txt" } },
-      [`GET ${P}/repository/files/new.bin?ref=main`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/tree?ref=main&per_page=100&page=1`]: { json: [
+        { name: "exists.txt", path: "exists.txt", type: "blob", mode: "100644" },
+      ] },
       [`POST ${P}/repository/commits`]: {
         json: { id: "sha1", web_url: "https://gitlab.com/o/r/-/commit/sha1" },
       },
@@ -162,7 +167,7 @@ describe("GitlabForge.commitChanges", () => {
         { path: "gone.txt", deleted: true },
       ],
     }, actor);
-    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1" });
+    expect(result).toEqual({ sha: "sha1", url: "https://gitlab.com/o/r/-/commit/sha1", modeChanges: [] });
     const commitCall = calls.find((c) => c.url === `${P}/repository/commits`)!;
     expect(JSON.parse(commitCall.init.body as string)).toEqual({
       branch: "main", commit_message: "m",
@@ -431,5 +436,140 @@ describe("GitlabForge.repoVisibility", () => {
     expect(await vis({ visibility: "internal" })).toBe("private");
     expect(await vis({ visibility: "private" })).toBe("private");
     expect(await vis({})).toBe("private");
+  });
+});
+
+describe("GitlabForge file modes (#157)", () => {
+  const ref = { owner: "o", name: "r" };
+  const tree = (r: string, dir: string | undefined, entries: unknown[], page = 1) => ({
+    [`GET ${P}/repository/tree?ref=${r}${dir ? `&path=${encodeURIComponent(dir)}` : ""}&per_page=100&page=${page}`]:
+      { json: entries },
+  });
+  const routes = {
+    [`GET ${P}/repository/branches/main`]: { json: { name: "main" } },
+    ...tree("main", undefined, [
+      { name: "run.sh", path: "run.sh", type: "blob", mode: "100755" },
+      { name: "plain.txt", path: "plain.txt", type: "blob", mode: "100644" },
+      { name: "link", path: "link", type: "blob", mode: "120000" },
+      { name: "bin", path: "bin", type: "tree", mode: "040000" },
+    ]),
+    ...tree("main", "bin", [{ name: "tool", path: "bin/tool", type: "blob", mode: "100755" }]),
+    ...tree("main", "vendor", [{ name: "lib", path: "vendor/lib", type: "commit", mode: "160000" }]),
+    [`POST ${P}/repository/commits`]: { json: { id: "sha1", web_url: "u" } },
+  };
+  const actions = (calls: { url: string; init: RequestInit }[]) =>
+    JSON.parse(calls.find((c) => c.url === `${P}/repository/commits`)!.init.body as string).actions;
+  const writes = (calls: { url: string; init: RequestInit }[]) =>
+    calls.filter((c) => (c.init.method ?? "GET") !== "GET");
+
+  it("creates a new 100755 file with execute_filemode and reports it", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const result = await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "bin/new.sh", content: "QQ==", mode: "100755" }],
+    }, actor);
+    expect(actions(calls)).toEqual([
+      { action: "create", file_path: "bin/new.sh", content: "QQ==", encoding: "base64", execute_filemode: true },
+    ]);
+    expect(result.modeChanges).toEqual([{ path: "bin/new.sh", from: null, to: "100755" }]);
+  });
+
+  it("updates an existing 100755 file without a chmod when no mode is given", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const result = await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [{ path: "run.sh", content: "QQ==" }, { path: "bin/tool", content: "Qg==" }],
+    }, actor);
+    expect(actions(calls)).toEqual([
+      { action: "update", file_path: "run.sh", content: "QQ==", encoding: "base64" },
+      { action: "update", file_path: "bin/tool", content: "Qg==", encoding: "base64" },
+    ]);
+    expect(result.modeChanges).toEqual([]);
+  });
+
+  it("adds a chmod action when the mode given differs from the current one", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const result = await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [
+        { path: "run.sh", content: "QQ==", mode: "100644" },
+        { path: "plain.txt", content: "Qg==", mode: "100755" },
+      ],
+    }, actor);
+    expect(actions(calls)).toEqual([
+      { action: "update", file_path: "run.sh", content: "QQ==", encoding: "base64" },
+      { action: "chmod", file_path: "run.sh", execute_filemode: false },
+      { action: "update", file_path: "plain.txt", content: "Qg==", encoding: "base64" },
+      { action: "chmod", file_path: "plain.txt", execute_filemode: true },
+    ]);
+    expect(result.modeChanges).toEqual([
+      { path: "run.sh", from: "100755", to: "100644" },
+      { path: "plain.txt", from: "100644", to: "100755" },
+    ]);
+  });
+
+  it("honours a mode on the inline createCommit path", async () => {
+    const { fn, calls } = makeFetch(routes);
+    await new GitlabForge({ credentials, fetch: fn }).createCommit(ref, {
+      branch: "main", message: "m", files: [{ path: "go.sh", content: "x", mode: "100755" }],
+    }, actor);
+    expect(actions(calls)).toEqual([
+      { action: "create", file_path: "go.sh", content: "x", execute_filemode: true },
+    ]);
+  });
+
+  it.each([
+    ["link", /symlink/],
+    ["vendor/lib", /submodule/],
+    ["bin", /directory/],
+  ])("refuses to write over %s before any write", async (path, msg) => {
+    const { fn, calls } = makeFetch(routes);
+    await expect(new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path, content: "QQ==" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid", message: expect.stringMatching(msg) });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("creates no branch when it refuses on a missing branch", async () => {
+    const { fn, calls } = makeFetch({
+      ...routes,
+      [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}`]: { json: { default_branch: "main" } },
+    });
+    await expect(new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "feat-x", message: "m", changes: [{ path: "link", content: "QQ==" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid" });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("reads a directory that does not exist as empty (all paths new)", async () => {
+    const { fn, calls } = makeFetch({
+      ...routes,
+      [`GET ${P}/repository/tree?ref=main&path=new&per_page=100&page=1`]: { status: 404, json: { message: "404 Tree Not Found" } },
+    });
+    await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "new/a.txt", content: "QQ==" }],
+    }, actor);
+    expect(actions(calls)).toEqual([
+      { action: "create", file_path: "new/a.txt", content: "QQ==", encoding: "base64" },
+    ]);
+  });
+
+  it("pages through a large directory and refuses past the page cap", async () => {
+    const full = (n: number) => Array.from({ length: 100 }, (_, i) => (
+      { name: `f${n}-${i}`, path: `f${n}-${i}`, type: "blob", mode: "100644" }));
+    const paged: Record<string, { json: unknown }> = {};
+    for (let n = 1; n <= 60; n++) Object.assign(paged, tree("main", undefined, full(n), n));
+    const { fn, calls } = makeFetch({ ...routes, ...paged });
+    // Found on page 2: an ordinary paged read.
+    await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "f2-5", content: "QQ==" }],
+    }, actor);
+    expect(actions(calls)[0]).toMatchObject({ action: "update", file_path: "f2-5" });
+    // Never found and every page full: the cap is reached and nothing is written.
+    const second = makeFetch({ ...routes, ...paged });
+    await expect(new GitlabForge({ credentials, fetch: second.fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "absent", content: "QQ==" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid", message: expect.stringMatching(/too large/) });
+    expect(writes(second.calls)).toEqual([]);
   });
 });
