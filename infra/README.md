@@ -384,11 +384,19 @@ OIDC-authenticated `cdk deploy` on every push to `main` (or on demand via
    (`critical-labs/agent-identity`). Deploy it without the overrides and
    the role trusts **upstream's** repository — upstream maintainers could
    then deploy into your AWS account; the role delegates to the CDK
-   bootstrap roles `cdk-<qualifier>-*`, which is admin-equivalent. Add
+   bootstrap roles, which is admin-equivalent. Add
    `CreateOidcProvider=false` to the overrides if the account already has a
-   GitHub OIDC provider, and `CdkQualifier=<q>` if step 1 bootstrapped with
-   `--qualifier <q>` (the default is CDK's own, `hnb659fds`; a mismatch
-   makes every deploy fail to assume its roles).
+   GitHub OIDC provider.
+
+   The role may assume only the deploy, file-publishing, image-publishing
+   and lookup roles of one CDK bootstrap, named by the `CdkQualifier`
+   parameter. Its default is CDK's own qualifier, `hnb659fds`, which step 1
+   and the app use, so the default needs no action. A custom qualifier
+   needs both sides, or every deploy fails at `sts:AssumeRole`: bootstrap
+   with `cdk bootstrap --qualifier <q>`, pass `CdkQualifier=<q>` to this
+   template, and set
+   `"context": { "@aws-cdk/core:bootstrapQualifier": "<q>" }` in
+   `infra/cdk.json`.
 3. In the repo: create an environment named `production`; set the secret
    `MAIL_DOMAIN` (it must be a **secret**, not a variable — the runner
    prints each step's env header before any `::add-mask::` a script could

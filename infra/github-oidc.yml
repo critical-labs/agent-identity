@@ -28,9 +28,11 @@ Parameters:
     Description: >
       The qualifier of the CDK bootstrap stack the deploys go through
       (cdk bootstrap --qualifier; the CDK default is hnb659fds). The role
-      may assume only that bootstrap's roles, cdk-<qualifier>-*. It must
-      match the qualifier the CDK app synthesizes with, or every deploy
-      fails to assume its roles.
+      may assume only that bootstrap's deploy, file-publishing,
+      image-publishing and lookup roles. It must match the qualifier the
+      CDK app synthesizes with (the @aws-cdk/core:bootstrapQualifier
+      context in infra/cdk.json, unset = hnb659fds), or every deploy fails
+      to assume its roles.
 
 Conditions:
   ShouldCreateProvider:
@@ -76,15 +78,20 @@ Resources:
             Version: "2012-10-17"
             Statement:
               # CDK v2 deploys through its bootstrap roles, so we delegate
-              # instead of enumerating service permissions. Only the roles of
-              # the one bootstrap stack named by CdkQualifier: cdk deploy
-              # assumes its deploy and file-publishing roles (and its lookup
-              # and image-publishing roles once the app uses lookups or Docker
-              # assets), never any other role whose name starts with cdk-.
+              # instead of enumerating service permissions. Only the four
+              # roles of the one bootstrap stack named by CdkQualifier that
+              # the CDK CLI assumes (the synthesized manifest names them:
+              # the stack's deploy role, the assets' publishing roles, and
+              # the lookup role). Not its cfn-exec-role, which only
+              # CloudFormation assumes, and not another bootstrap whose
+              # qualifier merely starts with this one. Any region.
               - Effect: Allow
                 Action: sts:AssumeRole
                 Resource:
-                  Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-*
+                  - Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-deploy-role-${AWS::AccountId}-*
+                  - Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-file-publishing-role-${AWS::AccountId}-*
+                  - Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-image-publishing-role-${AWS::AccountId}-*
+                  - Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/cdk-${CdkQualifier}-lookup-role-${AWS::AccountId}-*
               # SES rule-set activation APIs do not support resource scoping.
               - Effect: Allow
                 Action:
