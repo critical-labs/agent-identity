@@ -9,7 +9,7 @@
     "directory": "packages/mcp-shim"
   },
   "type": "module",
-  "bin": { "agent-identity-mcp": "./bin.js" },
+  "bin": { "agent-identity-mcp": "bin.js" },
   "files": ["bin.js", "README.md"],
   "engines": { "node": ">=20" },
   "publishConfig": { "access": "public" },

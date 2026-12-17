@@ -34,12 +34,13 @@
       "default": "./dist/index.js"
     },
     "./server": {
+      "types": "./dist/server.d.ts",
       "default": "./dist/server.js"
     }
   },
   "bin": {
-    "agent-identity": "./dist/cli.js",
-    "agent-identity-mcp": "./dist/server.js"
+    "agent-identity": "dist/cli.js",
+    "agent-identity-mcp": "dist/server.js"
   },
   "files": [
     "dist",
