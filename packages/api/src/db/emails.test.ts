@@ -52,6 +52,26 @@ describe("EmailsRepo", () => {
     expect("OUTBOUND#01ABC" > "EMAIL$").toBe(true);
   });
 
+  // #2: an unparseable receivedAt is NaN, which would corrupt both the ULID
+  // time prefix and the TTL. Refused before anything is written.
+  it("putEmail refuses a malformed receivedAt and writes nothing", async () => {
+    ddb.on(PutCommand).resolves({});
+    for (const receivedAt of ["not a date", ""]) {
+      await expect(repo.putEmail("482913", {
+        messageId: "m1", from: "a@b.c", subject: "s", receivedAt,
+        links: [], rawS3Key: "raw/m1",
+      })).rejects.toThrow(/receivedAt/);
+    }
+    expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
+  });
+
+  it("listEmails refuses a malformed since (400 via InvalidCursorError) without querying", async () => {
+    ddb.on(QueryCommand).resolves({ Items: [] });
+    await expect(repo.listEmails("482913", { since: "yesterday-ish" }))
+      .rejects.toBeInstanceOf(InvalidCursorError);
+    expect(ddb.commandCalls(QueryCommand)).toHaveLength(0);
+  });
+
   it("listEmails rejects a malformed cursor with InvalidCursorError", async () => {
     ddb.on(QueryCommand).resolves({ Items: [] });
     await expect(repo.listEmails("482913", { cursor: "notacursor" }))
