@@ -1,5 +1,5 @@
 import type { MergeBaseSpec } from "@agent-identity/shared";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CommitSigner, type CredentialStore, ForgeError } from "./forge.js";
 import { GithubForge } from "./github.js";
 import { FIX_KEY } from "./sshsig.fixture.js";
@@ -16,12 +16,35 @@ const actor = { name: "482913", email: "482913@agents.example" };
 
 type FakeRoute = { status?: number; json?: unknown; text?: string; headers?: Record<string, string> };
 
+/** How the fake answers a recursive tree read (#164): built from the
+ *  per-directory routes ("auto"), or truncated to force the fallback walk. */
+let recursiveMode: "auto" | "truncated" = "auto";
+type Listing = { truncated?: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+function recursiveListing(routes: Record<string, FakeRoute>, prefix: string, sha: string): FakeRoute | undefined {
+  const root = routes[`GET ${prefix}${sha}`];
+  if (!root || root.status) return root;
+  let truncated = recursiveMode === "truncated" || (root.json as Listing).truncated === true;
+  const tree: Listing["tree"] = [];
+  const walk = (listing: Listing, dir: string) => {
+    for (const e of listing.tree) {
+      tree.push({ ...e, path: `${dir}${e.path}` });
+      if (e.type !== "tree") continue;
+      const sub = routes[`GET ${prefix}${e.sha}`];
+      if (!sub || sub.status) { truncated = true; continue; }
+      walk(sub.json as Listing, `${dir}${e.path}/`);
+    }
+  };
+  walk(root.json as Listing, "");
+  return { json: { sha, truncated, tree: truncated ? tree.slice(0, 1) : tree } };
+}
+
 function makeFetch(routes: Record<string, FakeRoute>) {
   const calls: { url: string; init: RequestInit }[] = [];
   const fn = vi.fn(async (url: string, init: RequestInit = {}) => {
     calls.push({ url, init });
     const key = `${init.method ?? "GET"} ${url}`;
-    const route = routes[key];
+    const rec = /^GET (.*\/git\/trees\/)([^/?]+)\?recursive=1$/.exec(key);
+    const route = routes[key] ?? (rec ? recursiveListing(routes, rec[1]!, rec[2]!) : undefined);
     if (!route) throw new Error(`unexpected fetch: ${key}`);
     const body = route.text ?? JSON.stringify(route.json ?? {});
     return new Response(body, { status: route.status ?? 200, headers: route.headers });
@@ -412,7 +435,9 @@ describe("GithubForge.mergeBase (#156)", () => {
   });
 });
 
-describe("GithubForge.mergeBase file modes (#157 on a merge)", () => {
+describe.each(["auto", "truncated"] as const)("GithubForge.mergeBase file modes (#157 on a merge), recursive read: %s", (mode) => {
+  beforeEach(() => { recursiveMode = mode; });
+  afterEach(() => { recursiveMode = "auto"; });
   it("writes a sent 100755 file as 100755", async () => {
     const { fn, calls } = makeFetch(routes());
     await new GithubForge({ credentials, fetch: fn }).mergeBase(fork,
@@ -550,7 +575,8 @@ describe("forge_merge_base pre-review follow-ups", () => {
     expect(writes(calls)).toHaveLength(0);
   });
 
-  it("the dry run refuses a written path that is a symlink in the base tree; deleting it is fine", async () => {
+  it.each(["auto", "truncated"] as const)("the dry run refuses a written path that is a symlink in the base tree; deleting it is fine (%s)", async (mode) => {
+    recursiveMode = mode;
     const { forge: f, calls } = forge({
       [`GET ${FORK}/compare/${BASE}...${HEAD}`]: { json: { ahead_by: 1, behind_by: 1, merge_base_commit: { sha: MB },
         files: [{ filename: "link", status: "modified", sha: "l2" }] } },
@@ -560,6 +586,21 @@ describe("forge_merge_base pre-review follow-ups", () => {
     expect(writes(calls)).toHaveLength(0);
     expect(await f.mergeBaseCheck(fork, { branch: "feat", baseSha: BASE, paths: ["link"], deleted: ["link"] }, actor))
       .toMatchObject({ pullRequest: 7 });
+    recursiveMode = "auto";
+  });
+
+  it("the dry run names the reason when a file would replace a directory it empties (#164)", async () => {
+    const { forge: f, calls } = forge({
+      [`GET ${FORK}/git/trees/basetree`]: { json: { tree: [
+        { path: "a", mode: "040000", type: "tree", sha: "ta" },
+        { path: "both.ts", mode: "100644", type: "blob", sha: "same" },
+      ] } },
+      [`GET ${FORK}/git/trees/ta`]: { json: { tree: [{ path: "x", mode: "100644", type: "blob", sha: "x1" }] } },
+    });
+    await expect(f.mergeBaseCheck(fork, {
+      branch: "feat", baseSha: BASE, paths: ["pr.ts", "a/x", "a"], deleted: ["a/x"],
+    }, actor)).rejects.toMatchObject({ message: expect.stringContaining("replacing the directory a") });
+    expect(writes(calls)).toHaveLength(0);
   });
 
   it("refuses a path both sides changed to the same blob but with different modes, when not sent", async () => {

@@ -118,9 +118,17 @@ refuses a symlink (`120000`) or a submodule (`160000`) before any write.
   new path. So editing an executable file keeps it executable even when the
   client sends no mode. A path that is currently a symlink, submodule or
   directory on the branch is refused before any tree, commit or ref write.
-  If the proxy cannot tell a path's current mode (GitHub truncated the tree
-  listing, or a GitLab directory is too large to list), it refuses rather
-  than guess `100644`.
+  On GitHub the proxy reads the branch's tree once, recursively, and walks
+  it one directory at a time unless GitHub marks that listing complete
+  (`truncated: false`). If the proxy cannot tell a path's current mode (a
+  directory level not marked complete, a listing without entries, or a
+  GitLab directory too large to list), it refuses rather than guess
+  `100644`. A path below a file, symlink or submodule reads as new, since
+  nothing can exist under it.
+- **A file replacing a directory** (deleting everything under `a/` and
+  adding a file `a` in one delivery) is refused before any write, because
+  GitHub does not document such a tree. Deliver the deletions in one
+  commit, then the file in another.
 - **The result** carries `modeChanges`: every path whose mode the commit
   changed, as `{path, from, to}` (`from` is `null` for a new path; a new
   `100644` file is not listed). A proxy that predates modes returns no
