@@ -423,8 +423,9 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     return run(c, g, op, () => g.forge.updateIssue(ref, number, spec, attribution, g.actor),
       async (r) => ({
         type: "forge_issue_update",
-        // The summary is passed to the public tier verbatim, so it names the
-        // issue only; which fields changed stays in `detail` (keyed ledger).
+        // The summary names the issue only; which fields changed stays in
+        // `detail` (keyed ledger). The public tier rebuilds its own summary
+        // from public detail (#102), so this is the keyed view's wording.
         summary: `updated issue #${r.number} on ${repo}`,
         detail: {
           service: g.service, repo, number: r.number, fields,

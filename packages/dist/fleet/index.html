@@ -143,6 +143,8 @@ $("in-key").value = state.key;
 // Public mode hits the unauthenticated /fleet/public routes and sends no
 // credential at all; keyed mode is unchanged.
 const fleetBase = () => (state.pub ? "/fleet/public" : "/fleet");
+// The public feed is capped at 100 events by the API (#102); ask for no more.
+const feedLimit = () => (state.pub ? 100 : 200);
 
 async function call(path) {
   const headers = state.pub ? {} : { "x-viewer-key": state.key };
@@ -347,7 +349,7 @@ $("mailback").addEventListener("click", () => {
 async function refresh() {
   try {
     const [roster, feed] = await Promise.all([
-      call(fleetBase() + "/agents"), call(fleetBase() + "/activity?limit=200"),
+      call(fleetBase() + "/agents"), call(fleetBase() + "/activity?limit=" + feedLimit()),
     ]);
     state.mailCounts = {};
     if (!state.pub) {
@@ -397,8 +399,12 @@ async function connect(pub) {
 $("go").addEventListener("click", () => connect(false));
 $("go-public").addEventListener("click", () => connect(true));
 $("in-key").addEventListener("keydown", (e) => { if (e.key === "Enter") connect(false); });
-if (state.api && state.key) connect(false);
+// A reload resumes the mode last used (#102): a stored viewer key does not
+// turn a public session back into a keyed one. A key in the URL fragment is
+// an explicit request for keyed mode.
+if (state.api && frag.get("key")) connect(false);
 else if (state.api && localStorage.getItem("fleet.mode") === "public") connect(true);
+else if (state.api && state.key) connect(false);
 </script>
 </body>
 </html>
