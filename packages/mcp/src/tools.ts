@@ -56,6 +56,31 @@ function deliverableMode(path: string, mode: string): FileMode | { error: string
   return { error: `${path} is ${what}; forge commits write regular files (100644/100755) only` };
 }
 
+/** The changes in a `git diff --raw --no-renames -z` listing, each with
+ *  the mode it should get, or a refusal for anything that is not a regular
+ *  file (#157). Parses only: nothing is read or uploaded. */
+function rawDiffPlan(
+  out: string,
+): ({ path: string; deleted: true } | { path: string; mode: FileMode })[] | { error: string } {
+  const fields = out.split("\0");
+  const plan: ({ path: string; deleted: true } | { path: string; mode: FileMode })[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const meta = fields[i]!.replace(/^\n+/, "");
+    const path = fields[i + 1]!;
+    if (!meta.startsWith(":") || !path) continue;
+    const [, newMode = "", , , status = ""] = meta.slice(1).split(" ");
+    if (status.startsWith("D")) {
+      plan.push({ path, deleted: true });
+      continue;
+    }
+    if (!/^[AMT]/.test(status)) return { error: `cannot deliver ${path}: unexpected git diff status ${status}` };
+    const mode = deliverableMode(path, newMode);
+    if (typeof mode !== "string") return mode;
+    plan.push({ path, mode });
+  }
+  return plan;
+}
+
 /** Version skew (#157): a proxy that predates modes ignores `mode` and
  *  writes every file as 100644, and says nothing (no `modeChanges`). When
  *  that may have dropped an executable bit, the result says so instead of
@@ -409,6 +434,90 @@ export function makeTools(
         return withModeCheck(await manager.client().forgeCommitChanges(service, ref, {
           branch: args.branch, message: args.message, changes,
         }), plan.filter((p): p is { path: string; mode: FileMode } => "mode" in p));
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    },
+
+    // Bring a PR branch of the fork up to date with its base (#156): the
+    // caller merges locally (HEAD = the merge, `base` = the base head it
+    // merged), and the proxy writes ONE two-parent merge commit whose tree is
+    // the base's tree plus this diff, each file with its mode (#157). Local
+    // guards first: a clean tracked tree (bytes are read from the working
+    // tree), a base that resolves to a commit, HEAD containing it (else the
+    // diff would revert base work), regular files only, a non-empty diff.
+    // Then the proxy's read-only dry run, BEFORE any blob upload, so every
+    // refusal leaves nothing on the fork; the merge is pinned to the head the
+    // dry run planned on. The forge's tree is compared with the local one after.
+    async forgeMergeBase(args: {
+      service?: string; owner: string; repo: string; dir: string; base: string; branch: string;
+      baseBranch?: string; headSha?: string; message?: string; resolved?: string[];
+      allowPartialCheck?: boolean;
+    }) {
+      try {
+        const service = args.service ?? "github";
+        const ref: RepoRef = { owner: args.owner, name: args.repo };
+        const realDir = env.resolvePath(env.cwd(), args.dir);
+        const inside = (await env.git(["rev-parse", "--is-inside-work-tree"], realDir)).trim();
+        if (inside !== "true") return { error: `not a git repository: ${args.dir}` };
+        const dirty = (await env.git(["status", "--porcelain", "--untracked-files=no"], realDir)).trim();
+        if (dirty) {
+          return { error: "the worktree has uncommitted changes to tracked files; commit the merge first "
+            + "(the delivered bytes are read from the working tree)" };
+        }
+        // --end-of-options: a base starting with "-" is a rev, never an option.
+        let baseSha = "";
+        try {
+          baseSha = (await env.git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", `${args.base}^{commit}`], realDir)).trim();
+        } catch { /* reported below */ }
+        if (!/^[0-9a-f]{40}$/.test(baseSha)) {
+          return { error: `base "${args.base}" does not name a commit in ${args.dir}` };
+        }
+        try {
+          await env.git(["merge-base", "--is-ancestor", baseSha, "HEAD"], realDir);
+        } catch {
+          return { error: `HEAD does not contain ${args.base} (${baseSha}); merge it locally first, `
+            + "or the merge commit would revert the base's changes" };
+        }
+        const localTreeSha = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
+        const plan = rawDiffPlan(await env.git(
+          ["diff", "--raw", "--no-renames", "-z", `${baseSha}..HEAD`], realDir));
+        if (!Array.isArray(plan)) return plan;
+        if (plan.length === 0) {
+          return { error: `no changes between ${args.base} and HEAD: the branch would have no changes of its own` };
+        }
+        const common = {
+          branch: args.branch, baseSha,
+          ...(args.headSha !== undefined ? { headSha: args.headSha } : {}),
+          ...(args.baseBranch !== undefined ? { base: args.baseBranch } : {}),
+          ...(args.message !== undefined ? { message: args.message } : {}),
+          ...(args.resolved !== undefined ? { resolved: args.resolved } : {}),
+          ...(args.allowPartialCheck !== undefined ? { allowPartialCheck: args.allowPartialCheck } : {}),
+        };
+        const planned = await manager.client().forgeMergeBaseCheck(service, ref, {
+          ...common, paths: plan.map((p) => p.path),
+          deleted: plan.filter((p) => "deleted" in p).map((p) => p.path),
+        });
+        const changes: CommitChange[] = [];
+        for (const p of plan) {
+          if ("deleted" in p) {
+            changes.push(p);
+            continue;
+          }
+          const base64 = (await env.readInside(realDir, p.path)).toString("base64");
+          changes.push({ ...(await streamedAdd(service, ref, p.path, base64)), mode: p.mode });
+        }
+        // Pinned to the head the dry run checked: a push in between is refused.
+        const r = await manager.client().forgeMergeBase(service, ref, {
+          ...common, headSha: args.headSha ?? planned.parents[0]!, changes,
+        });
+        const treeMatchesLocal = r.treeSha === localTreeSha;
+        const mismatch = treeMatchesLocal ? undefined
+          : `the merge commit's tree ${r.treeSha} differs from the local merge tree ${localTreeSha}; `
+            + "compare them before asking for review";
+        const warning = [r.warning, mismatch].filter((w) => w !== undefined).join("; ");
+        return { ...r, localTreeSha, treeMatchesLocal, ...(warning ? { warning } : {}) };
       } catch (err) {
         return { error: (err as Error).message };
       }

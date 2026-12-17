@@ -111,6 +111,11 @@ const FORGE_RULES: Record<string, { repoFields: string[]; detailFields: string[]
   // A sync names only the fork: the upstream it synced from is the forge's
   // choice, not a field the agent supplied, and the event carries no ref.
   forge_sync: { repoFields: ["fork"], detailFields: ["service", "fork", "branch", "mergeType"] },
+  // A merge commit on a fork branch (#156) shows exactly what a commit
+  // shows. The base it merged names the upstream repo, which is not a party
+  // to the public event (a fork's visibility follows its source anyway), so
+  // it stays in the keyed ledger only.
+  forge_merge_base: { repoFields: ["repo"], detailFields: ["service", "repo", "branch", "sha"] },
 };
 
 const FORGE_SENDER_DOMAINS = ["github.com", "gitlab.com"];

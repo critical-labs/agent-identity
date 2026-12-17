@@ -629,6 +629,146 @@ describe("forge_deliver (#118)", () => {
   });
 });
 
+describe("forge_merge_base (#156)", () => {
+  const BASE = "b".repeat(40);
+  const HEAD = "a".repeat(40);
+  const result = {
+    sha: "m1", url: "u", parents: [HEAD, BASE], treeSha: "tree1",
+    base: "o/r:main", pullRequest: 7, partialCheck: false,
+  };
+  const plan = { parents: [HEAD, BASE], base: "o/r:main", pullRequest: 7, partialCheck: false };
+  // `git diff --raw -z` records: ":<old> <new> <oldsha> <newsha> <status>\0<path>\0".
+  const raw = (...recs: [string, string, string, string][]) =>
+    recs.map(([o, n, st, path]) => `:${o} ${n} ${"1".repeat(40)} ${"2".repeat(40)} ${st}\0${path}\0`).join("");
+  const DIFF = raw(["100644", "100644", "M", "pr.ts"], ["100644", "000000", "D", "old.ts"],
+    ["100644", "100755", "M", "run.sh"]);
+  function setup(over: { status?: string; ancestor?: boolean; diff?: string; tree?: string; base?: string | null } = {}) {
+    const git = vi.fn(async (args: string[]) => {
+      if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") return "true\n";
+      if (args[0] === "status") return over.status ?? "";
+      if (args[0] === "rev-parse" && args[1] === "--verify") {
+        if (over.base === null) throw new Error("exit 1");
+        return `${over.base ?? BASE}\n`;
+      }
+      if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return `${over.tree ?? "tree1"}\n`;
+      if (args[0] === "merge-base") {
+        if (over.ancestor === false) throw new Error("exit 1");
+        return "";
+      }
+      if (args[0] === "diff") return over.diff ?? DIFF;
+      throw new Error(`unexpected git ${args.join(" ")}`);
+    });
+    const order: string[] = [];
+    const forgePutBlob = vi.fn(async () => { order.push("blob"); return { sha: "blob1" }; });
+    const forgeMergeBaseCheck = vi.fn(async () => { order.push("check"); return plan; });
+    const forgeMergeBase = vi.fn(async () => { order.push("merge"); return result; });
+    const e: ForgeEnv = {
+      cwd: () => "/work",
+      readInside: vi.fn(async () => Buffer.from("x")),
+      resolvePath: vi.fn((root: string, target: string) => `${root}/${target}`),
+      git,
+    };
+    const tools = makeTools(
+      { client: () => ({ forgePutBlob, forgeMergeBase, forgeMergeBaseCheck }) } as never, e);
+    return { tools, git, forgePutBlob, forgeMergeBase, forgeMergeBaseCheck, order };
+  }
+  const args = {
+    owner: "fork-acct", repo: "r", dir: "wt", base: "upstream/main", branch: "feat",
+  };
+
+  it("dry-runs with paths only BEFORE any upload, then merges with modes, pinned to the planned head", async () => {
+    const { tools, git, forgeMergeBase, forgeMergeBaseCheck, order } = setup();
+    const res = await tools.forgeMergeBase({
+      ...args, baseBranch: "main", message: "merge", resolved: ["x.ts"], allowPartialCheck: true,
+    });
+    expect(res).toEqual({ ...result, localTreeSha: "tree1", treeMatchesLocal: true });
+    expect(git).toHaveBeenCalledWith(
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", "upstream/main^{commit}"], "/work/wt");
+    expect(git).toHaveBeenCalledWith(["merge-base", "--is-ancestor", BASE, "HEAD"], "/work/wt");
+    expect(git).toHaveBeenCalledWith(["diff", "--raw", "--no-renames", "-z", `${BASE}..HEAD`], "/work/wt");
+    expect(order).toEqual(["check", "blob", "blob", "merge"]);
+    const common = { branch: "feat", baseSha: BASE, base: "main", message: "merge", resolved: ["x.ts"], allowPartialCheck: true };
+    expect(forgeMergeBaseCheck).toHaveBeenCalledWith("github", { owner: "fork-acct", name: "r" },
+      { ...common, paths: ["pr.ts", "old.ts", "run.sh"], deleted: ["old.ts"] });
+    expect(forgeMergeBase).toHaveBeenCalledWith("github", { owner: "fork-acct", name: "r" }, {
+      ...common, headSha: HEAD,
+      changes: [
+        { path: "pr.ts", blobSha: "blob1", mode: "100644" }, { path: "old.ts", deleted: true },
+        { path: "run.sh", blobSha: "blob1", mode: "100755" },
+      ],
+    });
+  });
+
+  it("keeps a caller-pinned headSha as given", async () => {
+    const { tools, forgeMergeBase, forgeMergeBaseCheck } = setup();
+    await tools.forgeMergeBase({ ...args, headSha: "c".repeat(40) });
+    expect((forgeMergeBaseCheck.mock.calls[0] as unknown[])[2]).toMatchObject({ headSha: "c".repeat(40) });
+    expect((forgeMergeBase.mock.calls[0] as unknown[])[2]).toMatchObject({ headSha: "c".repeat(40) });
+  });
+
+  it("a refused dry run uploads nothing and writes nothing", async () => {
+    const { tools, forgePutBlob, forgeMergeBase, forgeMergeBaseCheck } = setup();
+    forgeMergeBaseCheck.mockRejectedValueOnce(new Error("API 409: merge_incomplete lost.ts"));
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("lost.ts") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("refuses a base that does not resolve (or reads as an option), uploading nothing", async () => {
+    for (const base of [null, "not-a-sha"]) {
+      const { tools, forgePutBlob, forgeMergeBaseCheck } = setup({ base });
+      expect(await tools.forgeMergeBase({ ...args, base: "--output=/tmp/x" }))
+        .toEqual({ error: expect.stringContaining("does not name a commit") });
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a symlink or submodule in the diff before any check or upload", async () => {
+    for (const mode of ["120000", "160000"]) {
+      const { tools, forgePutBlob, forgeMergeBaseCheck } = setup({
+        diff: raw(["100644", "100644", "M", "pr.ts"], ["000000", mode, "A", "link"]),
+      });
+      expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("link") });
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    }
+  });
+
+  it("warns when the forge's tree differs from the local merge tree", async () => {
+    const { tools } = setup({ tree: "other" });
+    const res = await tools.forgeMergeBase(args) as { treeMatchesLocal: boolean; warning: string };
+    expect(res.treeMatchesLocal).toBe(false);
+    expect(res.warning).toMatch(/differs from the local/);
+  });
+
+  it("refuses a HEAD that does not contain the base, uploading nothing", async () => {
+    const { tools, forgePutBlob, forgeMergeBase } = setup({ ancestor: false });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("does not contain") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("refuses uncommitted tracked changes, uploading nothing", async () => {
+    const { tools, forgePutBlob } = setup({ status: " M pr.ts\n" });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("uncommitted") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+  });
+
+  it("refuses an empty diff", async () => {
+    const { tools, forgeMergeBase, forgeMergeBaseCheck } = setup({ diff: "" });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("no changes") });
+    expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a client error as {error}", async () => {
+    const { tools, forgeMergeBase } = setup();
+    forgeMergeBase.mockRejectedValueOnce(new Error("does not support forge_merge_base"));
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: "does not support forge_merge_base" });
+  });
+});
+
 describe("contactOperator", () => {
   it("sends via the client and relays the result", async () => {
     const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "notify" }));
