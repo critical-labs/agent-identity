@@ -7,7 +7,7 @@ import {
 import { Hono } from "hono";
 import { adminKeyAuth, signatureAuth } from "./auth.js";
 import type { ActivityRepo } from "./db/activity.js";
-import type { AgentsRepo } from "./db/agents.js";
+import { AgentRevokedError, type AgentsRepo } from "./db/agents.js";
 import type { ContactsRepo } from "./db/contacts.js";
 import { InvalidCursorError, type EmailsRepo } from "./db/emails.js";
 import type { NoncesRepo } from "./db/nonces.js";
@@ -254,8 +254,17 @@ export function createApp(deps: Deps, now: () => number = Date.now): Hono {
     const granted = requested.filter((cap): cap is string =>
       typeof cap === "string" && CAPABILITY_RE.test(cap)
       && deps.autoCapabilities.includes(cap));
-    const { created, ...identity } =
-      await deps.agents.register(publicKey, fingerprint(publicKey), granted);
+    let registration: Awaited<ReturnType<typeof deps.agents.register>>;
+    try {
+      registration = await deps.agents.register(publicKey, fingerprint(publicKey), granted);
+    } catch (err) {
+      // #4: the middleware cannot check status here (a first registration has
+      // no record yet), so the repo refuses a revoked key and this answers
+      // exactly as every other route does for one: no identity, no grant.
+      if (err instanceof AgentRevokedError) return c.json({ error: "revoked" }, 403);
+      throw err;
+    }
+    const { created, ...identity } = registration;
     // Birth-only, by construction: the repo grants only when it CREATES the
     // record (created:false returns the existing record untouched), and the
     // ledger event is written only on that same birth. An already-registered

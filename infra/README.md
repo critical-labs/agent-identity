@@ -476,7 +476,9 @@ mean `AGENT_IDENTITY_FLEET_KEY` is missing or wrong on the agent's machine.
 A 403 on signed calls means the agent was revoked
 (`mailctl agent list` shows status; revocation is `mailctl agent revoke`),
 or the request timestamp is outside the ±5 minute skew tolerance — check
-the machine's clock.
+the machine's clock. Registration answers a revoked key with 403
+`{"error":"revoked"}` too: that pool profile's identity is gone for good,
+so remove it from the machine's pool rather than retrying.
 
 **Agents get 429.** The stage throttle is doing its job. If legitimate
 fleet traffic is being throttled, redeploy with higher

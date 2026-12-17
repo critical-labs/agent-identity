@@ -2,7 +2,7 @@ import { DynamoDBDocumentClient, GetCommand, ScanCommand, TransactWriteCommand, 
 import { mockClient } from "aws-sdk-client-mock";
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
-import { AgentsRepo } from "./agents.js";
+import { AgentRevokedError, AgentsRepo } from "./agents.js";
 
 const ddb = mockClient(DynamoDBDocumentClient);
 const repo = new AgentsRepo(ddb as never, "tbl", "mail.example.com");
@@ -76,6 +76,42 @@ describe("AgentsRepo.register", () => {
     const res = await repo.register("PUBKEY", "fp1");
     expect(res.agentId).toMatch(/^\d{6}$/);
     expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(2);
+  });
+
+  // #4: revocation is terminal. An existing record that is not exactly
+  // "active" is refused, never returned as a usable identity, and nothing is
+  // written — no retro-grant, no second identity for the same key.
+  it("refuses a revoked key and writes nothing, even with birth capabilities requested", async () => {
+    ddb.on(GetCommand).resolves({
+      Item: {
+        agentId: "482913", address: "482913@mail.example.com", status: "revoked",
+        capabilities: ["github"],
+      },
+    });
+    await expect(repo.register("PUBKEY", "fp1", ["github", "email"]))
+      .rejects.toBeInstanceOf(AgentRevokedError);
+    expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(0);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it("fails closed on a record whose status is missing or unknown", async () => {
+    for (const status of [undefined, "suspended", "ACTIVE"]) {
+      ddb.reset();
+      ddb.on(GetCommand).resolves({ Item: { agentId: "482913", address: "a", status } });
+      await expect(repo.register("PUBKEY", "fp1"), String(status))
+        .rejects.toBeInstanceOf(AgentRevokedError);
+      expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(0);
+    }
+  });
+
+  it("refuses a revoked winner on the concurrent-registration path", async () => {
+    ddb.on(GetCommand)
+      .resolvesOnce({})
+      .resolves({ Item: { agentId: "482913", address: "a", status: "revoked" } });
+    ddb.on(TransactWriteCommand)
+      .rejects(Object.assign(new Error("x"), { name: "TransactionCanceledException" }));
+    await expect(repo.register("PUBKEY", "fp1")).rejects.toBeInstanceOf(AgentRevokedError);
+    expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(1);
   });
 });
 
