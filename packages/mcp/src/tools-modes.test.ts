@@ -111,6 +111,23 @@ describe("forge_deliver file modes (#157)", () => {
     expect(res.warning).toMatch(/did not confirm file modes.*run\.sh.*100644/s);
   });
 
+  it("joins a base-pinning warning and a mode warning, never dropping either", async () => {
+    const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
+    const neither = vi.fn(async () => ({ sha: "c1", url: "u" }));
+    const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges: neither }), env({
+      git: gitWith(raw(["A", "000000", "100755", "run.sh"])),
+    }));
+    const res = await tools.forgeDeliver(deliver) as Record<string, string>;
+    expect(res.warning).toMatch(/did not confirm the commit's parent/);
+    expect(res.warning).toMatch(/did not confirm file modes.*run\.sh/s);
+    const viaCommit = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", baseSha: SHA,
+      files: [{ path: "go.sh", contentPath: "go.sh", mode: "100755" }],
+    }) as Record<string, string>;
+    expect(viaCommit.warning).toMatch(/did not confirm the commit's parent/);
+    expect(viaCommit.warning).toMatch(/did not confirm file modes.*go\.sh/s);
+  });
+
   it("does not warn an old proxy for an all-100644 delivery", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
     const old = committed({ sha: "c1", url: "u" });

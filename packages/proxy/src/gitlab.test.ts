@@ -230,6 +230,24 @@ describe("GitlabForge pinned base (#137)", () => {
     expect(calls.some((c) => c.url === P || c.url.endsWith("/repository/branches"))).toBe(false);
   });
 
+  // #137 with #157: a new branch's modes come from the base's tree.
+  it("keeps a base file's 100755 on a new branch created at the base", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404" } },
+      [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
+      [`GET ${P}/repository/tree?ref=${BASE}&per_page=100&page=1`]: {
+        json: [{ name: "run.sh", path: "run.sh", type: "blob", mode: "100755" }],
+      },
+      ...commitOk,
+    });
+    const r = await new GitlabForge({ credentials, fetch: fn }).commitChanges(ref,
+      { ...spec, changes: [{ path: "run.sh", content: "QQ==" }] }, actor);
+    expect(r).toMatchObject({ parentSha: BASE, modeChanges: [] });
+    const body = JSON.parse(calls.find((c) => c.url === `${P}/repository/commits`)!.init.body as string);
+    expect(body.start_sha).toBe(BASE);
+    expect(body.actions).toEqual([{ action: "update", file_path: "run.sh", content: "QQ==", encoding: "base64" }]);
+  });
+
   it("refuses a base the project cannot see as base_not_found naming forge_sync, writing NOTHING", async () => {
     const { fn, calls } = makeFetch({
       [`GET ${P}/repository/branches/feat-x`]: { status: 404, json: { message: "404" } },

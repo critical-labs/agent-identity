@@ -443,6 +443,36 @@ describe("GithubForge pinned base (#137)", () => {
     expect(calls.some((c) => c.url.endsWith("/git/trees"))).toBe(false);
   });
 
+  // #137 with #157: modes resolve in the tree of the parent the base picks,
+  // and every refusal still comes before any write, the branch included.
+  it("resolves modes in the pinned parent's tree, keeping 100755 there", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "behind" } },
+      ...commitTail(BASE, "feat-x"),
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [{ path: "run.sh", mode: "100755", type: "blob", sha: "x" }] } },
+    });
+    const r = await new GithubForge({ credentials, fetch: fn }).commitChanges(ref,
+      { branch: "feat-x", ...changes, changes: [{ path: "run.sh", blobSha: "b2" }] }, actor);
+    expect(r).toMatchObject({ parentSha: BASE, fastForwardedFrom: HEAD, modeChanges: [] });
+    const tree = JSON.parse(calls.find((c) => c.url.endsWith("/git/trees") && c.init.method === "POST")!
+      .init.body as string);
+    expect(tree).toEqual({ base_tree: "tree0", tree: [{ path: "run.sh", mode: "100755", type: "blob", sha: "b2" }] });
+  });
+
+  it("refuses a symlink in the base's tree before creating the missing branch", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      ...commitTail(BASE, "feat-x"),
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [{ path: "link", mode: "120000", type: "blob", sha: "l" }] } },
+      [`POST ${B}/git/refs`]: { status: 201, json: {} },
+    });
+    await expect(new GithubForge({ credentials, fetch: fn }).commitChanges(ref,
+      { branch: "feat-x", ...changes, changes: [{ path: "link", content: "x" }] }, actor))
+      .rejects.toThrow(/link is a symlink/);
+    expect(writes(calls)).toEqual([]);
+  });
+
   it("commitBase answers the parent with reads only, for a missing and an existing branch", async () => {
     const missing = makeFetch({
       [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
