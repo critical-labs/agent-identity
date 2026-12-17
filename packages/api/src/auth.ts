@@ -9,6 +9,16 @@ const SKEW_MS = 300_000;
 // headers before any hashing (#9's fixed-format concern).
 const MAX_ADMIN_KEY_CHARS = 128;
 
+// #9: both agent headers are fixed-format base64. An Ed25519 SPKI DER key is
+// 44 bytes (60 chars), a signature 64 bytes (88 chars). Node's decoder skips
+// whitespace and unused trailing bits, so a value must also be the canonical
+// encoding of its bytes: otherwise one signature has many spellings, and the
+// nonce store (keyed on the spelling) lets a signed request be replayed.
+const KEY_CHARS = 60;
+const SIG_CHARS = 88;
+const canonicalB64 = (v: string, chars: number): boolean =>
+  v.length === chars && Buffer.from(v, "base64").toString("base64") === v;
+
 declare module "hono" {
   interface ContextVariableMap {
     agent: AgentRecord;
@@ -22,6 +32,8 @@ export function signatureAuth(agents: AgentsRepo, nonces: NoncesRepo): Middlewar
     const ts = c.req.header("x-agent-timestamp");
     const sig = c.req.header("x-agent-signature");
     if (!key || !ts || !sig) return c.json({ error: "missing auth headers" }, 401);
+    if (!canonicalB64(key, KEY_CHARS)) return c.json({ error: "invalid key" }, 401);
+    if (!canonicalB64(sig, SIG_CHARS)) return c.json({ error: "invalid signature" }, 401);
 
     // NaN comparisons are false, so an unparseable timestamp must be
     // rejected explicitly or it would bypass the replay window entirely.
