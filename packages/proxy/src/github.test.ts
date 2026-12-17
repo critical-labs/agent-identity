@@ -453,6 +453,18 @@ describe("GithubForge pinned base (#137)", () => {
       .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor))
       .resolves.toEqual({ parentSha: BASE, branchExists: true, fastForwardedFrom: HEAD });
     expect(writes(behind.calls)).toEqual([]);
+
+    // A branch ahead of the base keeps its head: nothing moves, so the
+    // preflight reports no fastForwardedFrom.
+    const ahead = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { json: { object: { sha: HEAD } } },
+      [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "ahead" } },
+    });
+    const kept = await new GithubForge({ credentials, fetch: ahead.fn })
+      .commitBase(ref, { branch: "feat-x", baseSha: BASE }, actor);
+    expect(kept).toEqual({ parentSha: HEAD, branchExists: true });
+    expect(kept).not.toHaveProperty("fastForwardedFrom");
+    expect(writes(ahead.calls)).toEqual([]);
   });
 
   it("encodes the branch into one path unit in the commitBase ref read", async () => {
