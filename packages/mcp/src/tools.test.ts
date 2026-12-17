@@ -509,9 +509,101 @@ describe("forge_commit disk-read + streaming (#118)", () => {
   });
 });
 
+describe("forge_commit pinned base (#137)", () => {
+  const BASE = "ba5e00000000000000000000000000000000beef";
+  const env: ForgeEnv = {
+    cwd: () => "/repo",
+    readInside: vi.fn(async () => Buffer.from("BYTES")),
+    resolvePath: vi.fn((root: string, target: string) => `${root}/${target}`),
+    git: vi.fn(async () => ""),
+  };
+  const mgr = (client: Record<string, unknown>) => ({ client: () => client }) as never;
+
+  it("without baseSha: no preflight, old request shape", async () => {
+    const forgeCommitBase = vi.fn();
+    const forgeCommit = vi.fn(async () => ({ sha: "c1", url: "u" }));
+    const tools = makeTools(mgr({ forgeCommitBase, forgeCommit }), env);
+    const res = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", files: [{ path: "a", content: "x" }],
+    });
+    expect(res).toEqual({ sha: "c1", url: "u" });
+    expect(forgeCommitBase).not.toHaveBeenCalled();
+    expect(Object.keys((forgeCommit.mock.calls[0] as unknown as unknown[])[2] as object))
+      .not.toContain("baseSha");
+  });
+
+  it("with baseSha: preflight before the blob upload, baseSha on the commit", async () => {
+    const order: string[] = [];
+    const forgeCommitBase = vi.fn(async () => { order.push("preflight"); return { parentSha: BASE, branchExists: true }; });
+    const forgePutBlob = vi.fn(async () => { order.push("blob"); return { sha: "b1" }; });
+    const forgeCommitChanges = vi.fn(async () => { order.push("commit"); return { sha: "c1", url: "u", parentSha: BASE }; });
+    const tools = makeTools(mgr({ forgeCommitBase, forgePutBlob, forgeCommitChanges }), env);
+    const res = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", baseSha: BASE,
+      files: [{ path: "a", contentPath: "a" }],
+    });
+    expect(res).toEqual({ sha: "c1", url: "u", parentSha: BASE });
+    expect(order).toEqual(["preflight", "blob", "commit"]);
+    const [, , spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, { baseSha: string }];
+    expect(spec.baseSha).toBe(BASE);
+  });
+
+  it("refuses a baseSha that is not a full hex SHA, calling nothing", async () => {
+    const forgeCommitBase = vi.fn();
+    const forgeCommit = vi.fn();
+    const tools = makeTools(mgr({ forgeCommitBase, forgeCommit }), env);
+    const res = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", baseSha: "main",
+      files: [{ path: "a", content: "x" }],
+    });
+    expect(res).toEqual({ error: expect.stringContaining("baseSha") });
+    expect(forgeCommitBase).not.toHaveBeenCalled();
+    expect(forgeCommit).not.toHaveBeenCalled();
+  });
+
+  it("refuses, writing NOTHING, when the proxy predates base pinning (no preflight route)", async () => {
+    const forgeCommit = vi.fn();
+    const forgePutBlob = vi.fn();
+    const forgeCommitChanges = vi.fn();
+    const tools = makeTools(mgr({
+      forgeCommitBase: vi.fn(async () => undefined), forgeCommit, forgePutBlob, forgeCommitChanges,
+    }), env);
+    for (const files of [[{ path: "a", content: "x" }], [{ path: "a", contentPath: "a" }]]) {
+      const res = await tools.forgeCommit({
+        owner: "fork", repo: "r", branch: "b", message: "m", baseSha: BASE, files,
+      });
+      expect(res).toEqual({ error: expect.stringMatching(/predates base pinning.*must be updated/s) });
+    }
+    expect(forgeCommit).not.toHaveBeenCalled();
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeCommitChanges).not.toHaveBeenCalled();
+  });
+
+  it("still warns after the commit when the proxy answered the preflight but returned no parentSha", async () => {
+    const tools = makeTools(mgr({
+      forgeCommitBase: vi.fn(async () => ({ parentSha: BASE, branchExists: true })),
+      forgeCommit: vi.fn(async () => ({ sha: "c1", url: "u" })),
+    }), env);
+    const res = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", baseSha: BASE,
+      files: [{ path: "a", content: "x" }],
+    }) as Record<string, string>;
+    expect(res.warning).toMatch(/did not confirm/);
+  });
+});
+
 describe("forge_deliver (#118)", () => {
+  // The full SHA `git rev-parse --verify <base>^{commit}` resolves "main" to.
+  const BASE = "ba5e00000000000000000000000000000000beef";
+  // Every client answers the #137 preflight: a new branch parents on the base.
   function managerWith(client: Record<string, unknown>): ClaimManager {
-    return { client: () => client } as never;
+    return {
+      client: () => ({
+        forgeCommitBase: vi.fn(async (_s: string, _r: unknown, spec: { baseSha: string }) =>
+          ({ parentSha: spec.baseSha, branchExists: false })),
+        ...client,
+      }),
+    } as never;
   }
   const b64 = (s: string) => Buffer.from(s).toString("base64");
   function env(over: Partial<ForgeEnv> = {}): ForgeEnv {
@@ -523,29 +615,38 @@ describe("forge_deliver (#118)", () => {
       ...over,
     };
   }
-  const gitWith = (isRepo: string, diff: string) =>
-    vi.fn(async (args: string[]) =>
-      args[0] === "rev-parse" ? isRepo : diff);
+  // `tree` is the local HEAD^{tree} the delivered commit's tree is compared with.
+  const gitWith = (isRepo: string, diff: string, resolved = `${BASE}\n`, tree = "t1\n") =>
+    vi.fn(async (args: string[]) => {
+      if (args[0] === "rev-parse" && args[1] === "--verify") return resolved;
+      if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return tree;
+      return args[0] === "rev-parse" ? isRepo : diff;
+    });
   // `git diff --raw -z` records: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0".
   const raw = (...rows: [string, string, string, string][]) => rows.map(([st, from, to, path]) =>
     `:${from} ${to} ${"a".repeat(40)} ${"b".repeat(40)} ${st}\0${path}\0`).join("");
 
   it("computes the A/M/D set from git diff and streams each into one commit (github)", async () => {
     const forgePutBlob = vi.fn(async (_s, _r, _c) => ({ sha: `blob-${forgePutBlob.mock.calls.length}` }));
-    const forgeCommitChanges = vi.fn(async () => ({ sha: "c9", url: "https://forge/c9" }));
+    const forgeCommitChanges = vi.fn(async () => ({
+      sha: "c9", url: "https://forge/c9", parentSha: BASE, treeSha: "t9", modeChanges: [],
+    }));
     const git = gitWith("true\n", raw(
       ["A", "000000", "100644", "added.ts"], ["M", "100644", "100644", "changed/mod.ts"],
-      ["D", "100644", "000000", "removed.ts"], ["T", "120000", "100644", "typechg.ts"]));
+      ["D", "100644", "000000", "removed.ts"], ["T", "120000", "100644", "typechg.ts"]), `${BASE}\n`, "t9\n");
     const e = env({ git });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), e);
     const res = await tools.forgeDeliver({
       owner: "fork", repo: "r", dir: "sub/worktree", base: "main", branch: "feat", message: "ship it",
     });
-    expect(res).toEqual({ sha: "c9", url: "https://forge/c9" });
-    // dir resolved inside cwd; diff run against base..HEAD
+    expect(res).toEqual({ sha: "c9", url: "https://forge/c9", parentSha: BASE, treeSha: "t9", modeChanges: [] });
+    // dir resolved inside cwd; base resolved ONCE to a full SHA, and that SHA
+    // drives the diff
     expect(e.resolvePath).toHaveBeenCalledWith("/work", "sub/worktree");
     expect(git).toHaveBeenCalledWith(
-      ["diff", "--raw", "--no-renames", "-z", "main..HEAD"], "/work/sub/worktree");
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", "main^{commit}"], "/work/sub/worktree");
+    expect(git).toHaveBeenCalledWith(
+      ["diff", "--raw", "--no-renames", "-z", `${BASE}..HEAD`], "/work/sub/worktree");
     // three files read (A, M, T), one delete
     expect(forgePutBlob).toHaveBeenCalledTimes(3);
     const [, ref, spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, {
@@ -616,6 +717,140 @@ describe("forge_deliver (#118)", () => {
     });
     expect(res).toEqual({ error: expect.stringContaining("no changes") });
     expect(forgeCommitChanges).not.toHaveBeenCalled();
+  });
+
+  describe("pinned base (#137)", () => {
+    const X_TS = raw(["A", "000000", "100644", "x.ts"]);
+    const ok = { sha: "c1", url: "u", parentSha: BASE, treeSha: "t1" };
+    const args = { owner: "fork", repo: "r", dir: ".", base: "origin/main", branch: "b", message: "m" };
+
+    it("sends the ONE resolved SHA as baseSha, after a preflight that runs before any blob", async () => {
+      const order: string[] = [];
+      const forgeCommitBase = vi.fn(async () => { order.push("preflight"); return { parentSha: BASE, branchExists: false }; });
+      const forgePutBlob = vi.fn(async () => { order.push("blob"); return { sha: "b1" }; });
+      const forgeCommitChanges = vi.fn(async () => { order.push("commit"); return ok; });
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob, forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args);
+      expect(res).toEqual(ok);
+      expect(order).toEqual(["preflight", "blob", "commit"]);
+      expect(forgeCommitBase).toHaveBeenCalledWith("github", { owner: "fork", name: "r" },
+        { branch: "b", baseSha: BASE });
+      const [, , spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, { baseSha: string }];
+      expect(spec.baseSha).toBe(BASE);
+    });
+
+    it("a refused preflight (fork behind upstream) uploads and commits NOTHING", async () => {
+      const forgeCommitBase = vi.fn(async () => {
+        throw new Error('API 409: {"error":"base_not_found","detail":"sync the fork first (forge_sync)"}');
+      });
+      const forgePutBlob = vi.fn();
+      const forgeCommitChanges = vi.fn();
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob, forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args);
+      expect(res).toEqual({ error: expect.stringContaining("forge_sync") });
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeCommitChanges).not.toHaveBeenCalled();
+    });
+
+    it("errors, delivering nothing, when base does not name a local commit", async () => {
+      const forgeCommitBase = vi.fn();
+      const forgeCommitChanges = vi.fn();
+      const tools = makeTools(managerWith({ forgeCommitBase, forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS, "") }));
+      const res = await tools.forgeDeliver({ ...args, base: "no-such-ref" });
+      expect(res).toEqual({ error: expect.stringContaining("no-such-ref") });
+      expect(forgeCommitBase).not.toHaveBeenCalled();
+      expect(forgeCommitChanges).not.toHaveBeenCalled();
+    });
+
+    it("refuses before any upload when the proxy predates base pinning (no preflight route)", async () => {
+      const forgeCommitBase = vi.fn(async () => undefined);
+      const forgePutBlob = vi.fn();
+      const forgeCommitChanges = vi.fn();
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob, forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args);
+      expect(res).toEqual({ error: expect.stringMatching(/predates base pinning.*must be updated/s) });
+      expect((res as { error: string }).error).toContain(BASE);
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeCommitChanges).not.toHaveBeenCalled();
+    });
+
+    it("still warns after the commit when the result carries no parentSha", async () => {
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", treeSha: "t1" }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toMatch(/did not confirm/);
+    });
+
+    it("warns when the delivered tree differs from the local HEAD tree (file reverted since the last push)", async () => {
+      // Follow-up push onto an existing branch H: a file changed in the first
+      // push and since reverted to its base content is not in base..HEAD, so
+      // H's version survives and the trees differ.
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitBase = vi.fn(async () => ({ parentSha: H, branchExists: true }));
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", parentSha: H, treeSha: "remote" }));
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS, `${BASE}\n`, "local\n") }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.sha).toBe("c1");
+      expect(res.warning).toMatch(/tree remote differs from your local HEAD tree local/);
+      expect(res.warning).toMatch(/stale base/);
+    });
+
+    it("gives no warning when the delivered tree equals the local HEAD tree, even on an ancestor base", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitBase = vi.fn(async () => ({ parentSha: H, branchExists: true }));
+      const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", parentSha: H, treeSha: "t1" }));
+      const tools = makeTools(managerWith({ forgeCommitBase, forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toBeUndefined();
+    });
+
+    it("on GitLab (no treeSha) warns when the parent is not the base itself", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const run = async (parentSha: string) => {
+        const tools = makeTools(managerWith({
+          forgeCommitBase: vi.fn(async () => ({ parentSha, branchExists: true })),
+          forgeCommitChanges: vi.fn(async () => ({ sha: "c1", url: "u", parentSha })),
+        }), env({ git: gitWith("true\n", X_TS) }));
+        return await tools.forgeDeliver({ ...args, service: "gitlab" }) as Record<string, string>;
+      };
+      expect((await run(H)).warning).toMatch(/cannot compare trees/);
+      expect((await run(BASE)).warning).toBeUndefined();
+    });
+
+    it("tells the caller when the branch was fast-forwarded onto the base", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitChanges = vi.fn(async () => ({ ...ok, fastForwardedFrom: H }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.fastForwardedFrom).toBe(H);
+      expect(res.warning).toMatch(new RegExp(`fast-forwarded from ${H}`));
+    });
+
+    it("warns when the commit's parent differs from the preflight's answer", async () => {
+      const forgeCommitChanges = vi.fn(async () => ({ ...ok, parentSha: "0".repeat(40) }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toContain("0".repeat(40));
+      expect(res.warning).toContain(BASE);
+    });
+
+    it("joins a warning the proxy result already carries, never replacing it", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitChanges = vi.fn(async () => ({ ...ok, fastForwardedFrom: H, warning: "proxy note" }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toMatch(new RegExp(`^proxy note; .*fast-forwarded from ${H}`));
+    });
   });
 
   it("returns a clean error when dir escapes the sandbox", async () => {

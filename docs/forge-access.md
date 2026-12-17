@@ -20,7 +20,10 @@ Ed25519 identity, and it holds the forge credentials server-side and executes
   (GitHub). See [below](#bringing-a-pull-request-up-to-date).
 - **`forge_commit`** — create a commit. Authorship is set server-side to the
   calling identity; the request carries no author field, so it cannot be
-  forged.
+  forged. An optional `baseSha` pins the commit's parent (see
+  [pinning the base](#pinning-the-base)).
+- **`forge_deliver`** — deliver a local branch or worktree (`base..HEAD`) as
+  one commit at any size, with its base pinned the same way.
 - **`forge_open_pr` / `forge_comment`** — open a PR/MR or comment, with a
   footer attributing the acting identity.
 - **`forge_update_pr`** — edit the title and/or body of a PR/MR the acting
@@ -103,6 +106,57 @@ between the check and the sync, the ledger records the merge GitHub made
 rather than hides it. GitLab has no equivalent and needs none: each identity
 forks into its own namespace, so a stale GitLab fork is simply re-forked.
 
+## Pinning the base
+
+A commit request names a branch, not a parent. Without more, the proxy
+commits on the branch head, or creates a missing branch from the fork's
+default-branch head. If the change was diffed against a newer base than the
+fork has, the diff lands on an older tree, and every upstream change in
+between that touches the same files is silently reverted, while the call
+still reports success (#137).
+
+`forge_commit` takes an optional **`baseSha`**, and `forge_deliver` always
+sends one. `forge_deliver` resolves its `base` (a SHA or a ref name such as
+`origin/main`) locally, once, to a full commit SHA, and uses that one SHA for
+both the diff and the request. The proxy accepts only a full 40-character
+lowercase hex SHA, because the value reaches upstream URL paths. Then:
+
+| Branch on the fork | Result |
+|---|---|
+| missing | created at exactly `baseSha`. If the fork cannot see that commit: `base_not_found` (409). Run `forge_sync` on the fork, then deliver again. The proxy never falls back to another parent. |
+| head is the base, or the base is an ancestor of the head (a follow-up push with the original base) | committed on the head, as before. On GitLab, a push that lands between the check and the commit is not detected by the forge, because its commits API takes no expected parent. The commit then lands on the moved head, and `parentSha` shows it (`forge_deliver` and `forge_commit` turn the mismatch into a warning; a direct API caller must compare it). |
+| head is an ancestor of the base (the branch is behind) | GitHub: committed on the base, so the ref update is a lossless fast-forward. The result's `fastForwardedFrom` names the previous head: the branch, and any open PR on it, now also holds the commits in between. GitLab: refused (`base_conflict`), because moving the branch needs `force`, which is not atomic against a concurrent push. Deliver to a new branch. |
+| diverged from the base, or unrelated | refused (`base_conflict`, 409). Deliver to a new branch from the base. |
+
+Both refusals come before anything is written. `forge_deliver` (and
+`forge_commit` with `baseSha`) first calls a read-only preflight,
+`POST /forge/:service/commit-base`, which is pinned to the fork namespace
+like the commit. Blobs are uploaded only after it answers. The commit route
+runs the same check again.
+
+Every commit result carries **`parentSha`**, the parent the commit was really
+built on. On GitHub it also carries **`treeSha`**. GitLab's API exposes no
+tree id, so it is absent there. Check `parentSha` before opening a PR.
+
+**The tree check.** `base..HEAD` lists only paths that differ from the base.
+On an existing branch, a path the branch already holds but your HEAD no
+longer differs on (a file reverted to its base content, or removed again,
+since the last push) keeps the branch's version. A stale base, older than the
+one the branch was delivered from, rewrites the touched files without the
+upstream changes in between. So `forge_deliver` compares the commit's
+`treeSha` with the local `HEAD^{tree}` and adds a **`warning`** when they
+differ. On GitLab, which reports no tree, it warns whenever the commit was
+built on anything other than the base itself.
+
+**Version skew.** The proxy deploys separately from the npm client. An older
+proxy ignores `baseSha` and has no preflight route, so it would rebuild the
+silent revert this exists to stop. The client therefore **refuses** before
+uploading anything: the proxy must be updated first. Deploy the proxy, then
+release the client. After the write, every doubt is a `warning`, never plain
+success: a missing `parentSha`, one that differs from the preflight's answer
+(the branch moved in between), or a fast-forward. An old client against a new
+proxy sends no `baseSha` and behaves as before.
+
 ## File modes
 
 Forge commits write regular files only, as `100644` or `100755`; the proxy
@@ -114,7 +168,8 @@ refuses a symlink (`120000`) or a submodule (`160000`) before any write.
   same content, is delivered too. A path that is a symlink or submodule in
   the local branch is refused before any file is read or uploaded.
 - **The proxy** resolves each written file's mode as: the `mode` the request
-  gives, else the path's current mode on the branch, else `100644` for a
+  gives, else the path's current mode on the branch (with a pinned base,
+  in the tree of the parent the commit is built on), else `100644` for a
   new path. So editing an executable file keeps it executable even when the
   client sends no mode. A path that is currently a symlink, submodule or
   directory on the branch is refused before any tree, commit or ref write.
@@ -173,8 +228,9 @@ So every refusal comes before anything is written:
   100 pull requests is read; if it is full, the call refuses rather than
   report none (without `base`, it asks for `base`).
 - The branch is already up to date, or has no commits of its own.
-- The base head is not reachable from the fork. Run `forge_sync` on the
-  fork's base branch, then retry.
+- The base head is not reachable from the fork: a 409 `base_not_found`,
+  as for a delivery. Run `forge_sync` on the fork's base branch, then
+  retry.
 - A path the merge writes is a symlink, submodule or directory in the base
   tree. Forge commits write regular files only.
 - The merge would drop changes the pull request made: paths the agent did

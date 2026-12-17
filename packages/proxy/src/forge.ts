@@ -1,5 +1,6 @@
 import type {
-  BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
+  BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
+  CommitChangesSpec, CommitResult, CommitSpec,
   ForgeProvisionResult, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec,
   MergeBaseCheckResult, MergeBaseCheckSpec, MergeBaseResult, MergeBaseSpec, PrResult, PrSpec, PrUpdateSpec,
   RepoInfo, RepoRef, RepoVisibility, SyncResult,
@@ -15,7 +16,8 @@ export interface Author {
 export type ForgeErrorKind =
   | "merge_incomplete"
   | "not_found" | "forbidden" | "non_fast_forward" | "rate_limited"
-  | "upstream_auth" | "invalid" | "not_provisioned" | "fork_diverged";
+  | "upstream_auth" | "invalid" | "not_provisioned" | "fork_diverged"
+  | "base_not_found" | "base_conflict";
 
 const STATUS: Record<ForgeErrorKind, number> = {
   // A merge (#156) that would drop pull-request changes the caller neither
@@ -34,6 +36,13 @@ const STATUS: Record<ForgeErrorKind, number> = {
   // the agent; the agent's remedy is a fresh branch, so this is a conflict,
   // not a bad request.
   fork_diverged: 409,
+  // A pinned commit base (#137) the fork cannot see: the fork is behind its
+  // upstream, and forge_sync is the remedy. 409 (state), not 404, so a client
+  // can tell it apart from a proxy that has no such route.
+  base_not_found: 409,
+  // A pinned base that has diverged from (or is unrelated to) the existing
+  // branch: committing would silently revert work. Remedy: a new branch.
+  base_conflict: 409,
 };
 
 export const statusFor = (kind: ForgeErrorKind): number => STATUS[kind];
@@ -66,6 +75,11 @@ export interface Forge {
    *  is FORCED to the actor exactly as createCommit; branch auto-create and
    *  the fork-namespace pin are unchanged. */
   commitChanges(ref: RepoRef, spec: CommitChangesSpec, actor: Author): Promise<CommitResult>;
+  /** Read-only preflight for a pinned base (#137): the parent a commit to
+   *  `spec.branch` with `spec.baseSha` would get, or the same refusal
+   *  (base_not_found / base_conflict) the commit would raise. Writes nothing,
+   *  so a client can run it before uploading any blob. */
+  commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author): Promise<CommitBaseResult>;
   openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author): Promise<PrResult>;
   /** Edit the title and/or body of PR/MR `number` on `ref`. Author-only by
    *  construction: the adapter reads the PR first and refuses, with

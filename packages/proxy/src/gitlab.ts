@@ -1,5 +1,6 @@
 import type {
-  BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
+  BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
+  CommitChangesSpec, CommitResult, CommitSpec,
   FileMode, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, MergeBaseCheckResult,
   MergeBaseCheckSpec, MergeBaseResult, MergeBaseSpec,
   ModeChange, PrResult, PrSpec, PrUpdateSpec, RepoInfo, RepoRef, RepoVisibility, SyncResult,
@@ -137,6 +138,51 @@ export class GitlabForge implements Forge {
     return { ref: proj.default_branch, missing: true };
   }
 
+  /** #137: where a commit pinned to `baseSha` goes, reads only. A missing
+   *  branch is created at the base (commits API `start_sha`); an existing
+   *  branch is committed on only when the base is its head or an ancestor of
+   *  it. A branch BEHIND the base is refused: GitLab can only move it with
+   *  `force`, which is not atomic against a concurrent push. Diverged or
+   *  unrelated: refused, since the diff would silently revert work. */
+  private async planBase(
+    project: string, branch: string, baseSha: string, agentId: string,
+  ): Promise<{ head?: string; parentSha: string }> {
+    let head: string | undefined;
+    try {
+      const b = await this.gl<{ commit: { id: string } }>("GET",
+        `/projects/${project}/repository/branches/${encodeURIComponent(branch)}`, agentId);
+      head = b.commit.id;
+    } catch (err) {
+      if (!(err instanceof ForgeError && err.kind === "not_found")) throw err;
+    }
+    if (head === baseSha) return { head, parentSha: head };
+    try {
+      await this.gl("GET", `/projects/${project}/repository/commits/${encodeURIComponent(baseSha)}`, agentId);
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") {
+        throw new ForgeError("base_not_found",
+          `base ${baseSha} not found in ${decodeURIComponent(project)}; `
+          + "bring the fork up to date with its upstream first, then deliver again");
+      }
+      throw err;
+    }
+    if (head === undefined) return { parentSha: baseSha };
+    const mb = await this.gl<{ id: string }>("GET",
+      `/projects/${project}/repository/merge_base?refs%5B%5D=${encodeURIComponent(baseSha)}`
+      + `&refs%5B%5D=${encodeURIComponent(head)}`, agentId);
+    if (mb.id === baseSha) return { head, parentSha: head };
+    throw new ForgeError("base_conflict", mb.id === head
+      ? `branch ${branch} is behind base ${baseSha}; GitLab cannot fast-forward it atomically. `
+        + "Deliver to a new branch from the base instead"
+      : `base ${baseSha} and the branch head ${head} have diverged; committing would revert `
+        + "work on the branch. Deliver to a new branch from the base instead");
+  }
+
+  async commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author): Promise<CommitBaseResult> {
+    const plan = await this.planBase(this.project(ref), spec.branch, spec.baseSha, actor.name);
+    return { parentSha: plan.parentSha, branchExists: plan.head !== undefined };
+  }
+
   /** Create the missing branch from `from`. Returns false when it appeared
    *  between check and create, so the caller commits onto it as-is. Runs only
    *  inside a commit, which the proxy policy-gates before any call. */
@@ -247,30 +293,50 @@ export class GitlabForge implements Forge {
   /** Resolve modes, create a missing branch, and post the commit with
    *  authorship FORCED to the acting identity. The namespace pin
    *  (fork-namespace policy) and app-layer validation run in the proxy
-   *  BEFORE this adapter is reached, and every mode refusal happens before
-   *  the branch is created, so a rejected commit writes nothing. */
+   *  BEFORE this adapter is reached, and every mode and base refusal
+   *  happens before the branch is created, so a rejected commit writes
+   *  nothing. With a pinned base (#137) the parent is planned first; a
+   *  missing branch is not created separately but by the commit itself
+   *  (`start_sha`), and modes resolve against the base's tree. */
   private async commitActions(
     p: string, branch: string, message: string,
-    changes: (FileWrite | { path: string; deleted: true })[], actor: Author,
+    changes: (FileWrite | { path: string; deleted: true })[], actor: Author, baseSha?: string,
   ): Promise<CommitResult> {
-    const peek = await this.peekBranch(p, branch, actor.name);
-    let resolved = await this.actionsFor(p, peek.ref, changes, actor.name);
-    if (peek.missing && !(await this.createBranch(p, branch, peek.ref, actor.name))) {
-      // Raced: the branch appeared meanwhile; resolve against it instead.
-      resolved = await this.actionsFor(p, branch, changes, actor.name);
+    let resolved: Awaited<ReturnType<GitlabForge["actionsFor"]>>;
+    let startSha: string | undefined;
+    if (baseSha) {
+      const plan = await this.planBase(p, branch, baseSha, actor.name);
+      if (plan.head === undefined) startSha = baseSha;
+      // Modes come from the head the base check saw, not from whatever the
+      // branch name points at by now.
+      resolved = await this.actionsFor(p, plan.head ?? baseSha, changes, actor.name);
+    } else {
+      const peek = await this.peekBranch(p, branch, actor.name);
+      resolved = await this.actionsFor(p, peek.ref, changes, actor.name);
+      if (peek.missing && !(await this.createBranch(p, branch, peek.ref, actor.name))) {
+        // Raced: the branch appeared meanwhile; resolve against it instead.
+        resolved = await this.actionsFor(p, branch, changes, actor.name);
+      }
     }
-    const commit = await this.gl<{ id: string; web_url: string }>(
+    const commit = await this.gl<{ id: string; web_url: string; parent_ids?: string[] }>(
       "POST", `/projects/${p}/repository/commits`, actor.name, {
         branch, commit_message: message,
         author_name: actor.name, author_email: actor.email,
+        ...(startSha ? { start_sha: startSha } : {}),
         actions: resolved.actions,
       });
-    return { sha: commit.id, url: commit.web_url, modeChanges: resolved.modeChanges };
+    // GitLab exposes no tree id, so treeSha stays absent here (#137).
+    const parentSha = commit.parent_ids?.[0];
+    return {
+      sha: commit.id, url: commit.web_url, ...(parentSha ? { parentSha } : {}),
+      modeChanges: resolved.modeChanges,
+    };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
     return this.commitActions(this.project(ref), spec.branch, spec.message,
-      spec.files.map((f) => ({ path: f.path, fields: { content: f.content }, mode: f.mode })), actor);
+      spec.files.map((f) => ({ path: f.path, fields: { content: f.content }, mode: f.mode })), actor,
+      spec.baseSha);
   }
 
   /** GitLab's commits API carries content inline, so there is no separate
@@ -301,7 +367,7 @@ export class GitlabForge implements Forge {
       ? c
       : { path: c.path, fields: { content: (c as { content: string }).content, encoding: "base64" },
         mode: c.mode }));
-    return this.commitActions(this.project(ref), spec.branch, spec.message, changes, actor);
+    return this.commitActions(this.project(ref), spec.branch, spec.message, changes, actor, spec.baseSha);
   }
 
   async openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author): Promise<PrResult> {

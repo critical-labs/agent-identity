@@ -78,6 +78,12 @@ export interface CommitSpec {
   branch: string;
   message: string;
   files: ForgeFile[];
+  /** Pin the commit's parent (#137): a full commit SHA the change was made
+   *  against. A missing branch is created at exactly this SHA; an existing
+   *  branch is committed on only when the base is related to it (see
+   *  docs/forge-access.md). Absent: the branch head, or a missing branch is
+   *  created from the repo's default-branch head, as before. */
+  baseSha?: string;
 }
 
 /** A single change in a size-agnostic (tree/actions-based) commit (#118).
@@ -98,6 +104,12 @@ export interface CommitChangesSpec {
   branch: string;
   message: string;
   changes: CommitChange[];
+  /** Pin the commit's parent (#137): a full commit SHA the change was made
+   *  against. A missing branch is created at exactly this SHA; an existing
+   *  branch is committed on only when the base is related to it (see
+   *  docs/forge-access.md). Absent: the branch head, or a missing branch is
+   *  created from the repo's default-branch head, as before. */
+  baseSha?: string;
 }
 
 /** Payload for the blob-upload port (#118): one file's bytes, base64. */
@@ -138,10 +150,35 @@ export interface ModeChange {
 export interface CommitResult {
   sha: string;
   url: string;
+  /** The parent the commit was actually built on (#137). Absent from
+   *  proxies predating the field: a caller that pinned a base must treat a
+   *  missing value as unconfirmed, never as success. */
+  parentSha?: string;
+  /** The commit's tree SHA (#137). Absent on GitLab (its API exposes no
+   *  tree id) and from proxies predating the field. */
+  treeSha?: string;
+  /** Set when a pinned base was ahead of the existing branch (#137): the
+   *  branch's previous head. The branch was fast-forwarded onto the base, so
+   *  it (and any open PR on it) now also holds the commits in between. */
+  fastForwardedFrom?: string;
   /** Every path whose mode changed, new 100755 paths included. A proxy that
    *  understands modes always sets it (possibly empty); its absence means the
    *  proxy predates #157 and wrote every file as 100644. */
   modeChanges?: ModeChange[];
+}
+
+/** Where a commit with a pinned base would be parented (#137): the
+ *  read-only preflight a client runs before uploading anything. */
+export interface CommitBaseSpec {
+  branch: string;
+  baseSha: string;
+}
+
+export interface CommitBaseResult {
+  parentSha: string;
+  branchExists: boolean;
+  /** The branch head the commit would fast-forward from (see CommitResult). */
+  fastForwardedFrom?: string;
 }
 
 /** An edit to a PR/MR the acting account opened. At least one field is

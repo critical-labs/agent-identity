@@ -191,6 +191,44 @@ describe("forge methods", () => {
     });
   });
 
+  it("forgeCommitBase posts the pinned base to the commit-base path (#137)", async () => {
+    const fetchMock = makeFetch({ parentSha: "b".repeat(40), branchExists: false });
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    const res = await client.forgeCommitBase("github", { owner: "o", name: "r" },
+      { branch: "feat", baseSha: "b".repeat(40) });
+    expect(res).toEqual({ parentSha: "b".repeat(40), branchExists: false });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.example/forge/github/commit-base");
+    expect(JSON.parse(init.body as string)).toEqual({
+      owner: "o", repo: "r", branch: "feat", baseSha: "b".repeat(40),
+    });
+  });
+
+  it("forgeCommitBase returns undefined when the proxy predates the route (bare 404)", async () => {
+    const fetchMock = vi.fn(async () => new Response("404 Not Found", { status: 404 }));
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    await expect(client.forgeCommitBase("github", { owner: "o", name: "r" },
+      { branch: "feat", baseSha: "b".repeat(40) })).resolves.toBeUndefined();
+  });
+
+  it("forgeCommitBase still throws a proxy's own JSON errors, 404s included", async () => {
+    for (const [status, body] of [
+      [404, { error: "not_found", detail: "not found on github" }],
+      [409, { error: "base_not_found", detail: "sync the fork first (forge_sync)" }],
+    ] as const) {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), { status }));
+      const client = new AgentIdentityClient({
+        apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+      });
+      await expect(client.forgeCommitBase("github", { owner: "o", name: "r" },
+        { branch: "feat", baseSha: "b".repeat(40) })).rejects.toThrow(body.error);
+    }
+  });
+
   it("forgeRepo GETs the repo info path", async () => {
     const fetchMock = makeFetch({ defaultBranch: "main", headSha: "abc" });
     const client = new AgentIdentityClient({

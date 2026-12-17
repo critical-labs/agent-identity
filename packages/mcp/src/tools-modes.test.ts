@@ -8,9 +8,17 @@ import { defaultForgeEnv, makeTools, type ForgeEnv } from "./tools.js";
 
 // File modes through forge_commit and forge_deliver (#157).
 
+// The #137 preflight: a proxy that pins bases answers it. Here it always
+// plans the commit on the base itself.
 function managerWith(client: Record<string, unknown>): ClaimManager {
-  return { client: () => client } as never;
+  const forgeCommitBase = async (_s: string, _r: unknown, spec: { baseSha: string }) =>
+    ({ parentSha: spec.baseSha, branchExists: false });
+  return { client: () => ({ forgeCommitBase, ...client }) } as never;
 }
+// A commit result that confirms the parent it was pinned to (#137).
+const committed = (result: Record<string, unknown>) =>
+  vi.fn(async (_s: string, _r: unknown, spec: { baseSha?: string }) =>
+    ({ ...result, ...(spec.baseSha ? { parentSha: spec.baseSha } : {}) }));
 function env(over: Partial<ForgeEnv> = {}): ForgeEnv {
   return {
     cwd: () => "/work",
@@ -22,14 +30,21 @@ function env(over: Partial<ForgeEnv> = {}): ForgeEnv {
 }
 const raw = (...rows: [string, string, string, string][]) => rows.map(([st, from, to, path]) =>
   `:${from} ${to} ${"a".repeat(40)} ${"b".repeat(40)} ${st}\0${path}\0`).join("");
+// `base` resolves to SHA (#137); HEAD^{tree} is not compared, since the fakes
+// report no treeSha.
+const SHA = "ba5e000000000000000000000000000000000000";
 const gitWith = (diff: string) =>
-  vi.fn(async (args: string[]) => (args[0] === "rev-parse" ? "true\n" : diff));
+  vi.fn(async (args: string[]) => {
+    if (args[0] === "rev-parse" && args[1] === "--verify") return `${SHA}\n`;
+    if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return "t\n";
+    return args[0] === "rev-parse" ? "true\n" : diff;
+  });
 const deliver = { owner: "fork", repo: "r", dir: ".", base: "main", branch: "b", message: "m" };
 
 describe("forge_deliver file modes (#157)", () => {
   it("sends each added/modified file's mode, including a mode-only change", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
-    const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", modeChanges: [] }));
+    const forgeCommitChanges = committed({ sha: "c1", url: "u", modeChanges: [] });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), env({
       git: gitWith(raw(
         ["A", "000000", "100755", "bin/new.sh"],
@@ -50,7 +65,7 @@ describe("forge_deliver file modes (#157)", () => {
 
   it("keeps a path with tabs, quotes or newlines intact (-z, no quoting)", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
-    const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", modeChanges: [] }));
+    const forgeCommitChanges = committed({ sha: "c1", url: "u", modeChanges: [] });
     const odd = "dir/we\tird \"name\"\nx.txt";
     const e = env({ git: gitWith(raw(["A", "000000", "100644", odd])) });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), e);
@@ -75,19 +90,19 @@ describe("forge_deliver file modes (#157)", () => {
   });
 
   it("still deletes a path that was a symlink", async () => {
-    const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", modeChanges: [] }));
+    const forgeCommitChanges = committed({ sha: "c1", url: "u", modeChanges: [] });
     const tools = makeTools(managerWith({ forgeCommitChanges }), env({
       git: gitWith(raw(["D", "120000", "000000", "old-link"])),
     }));
     const res = await tools.forgeDeliver(deliver);
-    expect(res).toEqual({ sha: "c1", url: "u", modeChanges: [] });
+    expect(res).toEqual({ sha: "c1", url: "u", modeChanges: [], parentSha: SHA });
     expect(forgeCommitChanges).toHaveBeenCalledWith("github", { owner: "fork", name: "r" },
-      { branch: "b", message: "m", changes: [{ path: "old-link", deleted: true }] });
+      { branch: "b", message: "m", changes: [{ path: "old-link", deleted: true }], baseSha: SHA });
   });
 
   it("warns when a proxy that predates modes may have dropped an executable bit", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
-    const old = vi.fn(async () => ({ sha: "c1", url: "u" }));
+    const old = committed({ sha: "c1", url: "u" });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges: old }), env({
       git: gitWith(raw(["A", "000000", "100755", "run.sh"])),
     }));
@@ -96,13 +111,30 @@ describe("forge_deliver file modes (#157)", () => {
     expect(res.warning).toMatch(/did not confirm file modes.*run\.sh.*100644/s);
   });
 
+  it("joins a base-pinning warning and a mode warning, never dropping either", async () => {
+    const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
+    const neither = vi.fn(async () => ({ sha: "c1", url: "u" }));
+    const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges: neither }), env({
+      git: gitWith(raw(["A", "000000", "100755", "run.sh"])),
+    }));
+    const res = await tools.forgeDeliver(deliver) as Record<string, string>;
+    expect(res.warning).toMatch(/did not confirm the commit's parent/);
+    expect(res.warning).toMatch(/did not confirm file modes.*run\.sh/s);
+    const viaCommit = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m", baseSha: SHA,
+      files: [{ path: "go.sh", contentPath: "go.sh", mode: "100755" }],
+    }) as Record<string, string>;
+    expect(viaCommit.warning).toMatch(/did not confirm the commit's parent/);
+    expect(viaCommit.warning).toMatch(/did not confirm file modes.*go\.sh/s);
+  });
+
   it("does not warn an old proxy for an all-100644 delivery", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "blob" }));
-    const old = vi.fn(async () => ({ sha: "c1", url: "u" }));
+    const old = committed({ sha: "c1", url: "u" });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges: old }), env({
       git: gitWith(raw(["M", "100755", "100644", "demoted.sh"])),
     }));
-    expect(await tools.forgeDeliver(deliver)).toEqual({ sha: "c1", url: "u" });
+    expect(await tools.forgeDeliver(deliver)).toEqual({ sha: "c1", url: "u", parentSha: SHA });
   });
 });
 
@@ -187,11 +219,13 @@ describe("forge_deliver against a real git repository (#157)", () => {
     chmodSync(join(dir, "plain.sh"), 0o755);                     // keep the tree clean
 
     const forgePutBlob = vi.fn(async (_s: string, _r: unknown, b64: string) => ({ sha: `blob:${b64}` }));
-    const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u", modeChanges: [] }));
+    const forgeCommitChanges = committed({ sha: "c1", url: "u", modeChanges: [] });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }),
       { ...defaultForgeEnv, cwd: () => dir! });
     const res = await tools.forgeDeliver({ ...deliver, base: "HEAD~1" });
-    expect(res).toEqual({ sha: "c1", url: "u", modeChanges: [] });
+    expect(res).toEqual({
+      sha: "c1", url: "u", modeChanges: [], parentSha: expect.stringMatching(/^[0-9a-f]{40}$/),
+    });
     const [, , spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, { changes: Record<string, unknown>[] }];
     const b64 = (s: string) => `blob:${Buffer.from(s).toString("base64")}`;
     expect(spec.changes).toEqual([

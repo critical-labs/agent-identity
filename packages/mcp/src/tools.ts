@@ -2,8 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   isPinnedLink, matchesSenderDomain,
-  type AgentStatusState, type AgentStatusView, type CommitChange, type CommitResult,
-  type EmailSummary, type FileMode, type RepoRef,
+  type AgentStatusState, type AgentStatusView, type CommitBaseResult, type CommitChange,
+  type CommitResult, type EmailSummary, type FileMode, type RepoRef,
 } from "@agent-identity/shared";
 import type { ClaimManager, IdentityStatus } from "./claim-manager.js";
 import { readInside, resolveInside } from "./sandbox.js";
@@ -89,12 +89,12 @@ function withModeCheck<T extends CommitResult>(result: T, changes: { path: strin
   if (result.modeChanges !== undefined) return result;
   const exec = changes.filter((c) => c.mode === "100755").map((c) => c.path);
   if (exec.length === 0) return result;
-  return {
-    ...result,
-    warning: `the forge proxy did not confirm file modes (it predates mode support): `
-      + `${exec.join(", ")} were likely written as 100644, not 100755. `
-      + `Check the commit's tree; the proxy needs a redeploy.`,
-  };
+  const msg = `the forge proxy did not confirm file modes (it predates mode support): `
+    + `${exec.join(", ")} were likely written as 100644, not 100755. `
+    + `Check the commit's tree; the proxy needs a redeploy.`;
+  // Joined, never overwritten: a base-pinning warning (#137) may be there.
+  const prior = (result as { warning?: string }).warning;
+  return { ...result, warning: prior ? `${prior}; ${msg}` : msg };
 }
 
 export interface WaitArgs {
@@ -148,6 +148,52 @@ export function makeTools(
     service === "github"
       ? { path, content }
       : { path, content: Buffer.from(content, "utf8").toString("base64") };
+
+  // #137 base pinning. A full lowercase hex SHA is all the proxy accepts.
+  const isFullSha = (v: string) => /^[0-9a-f]{40}$/.test(v);
+  // Read-only preflight, run BEFORE any blob upload so a refusal (fork
+  // behind its upstream, diverged branch) writes nothing. A proxy that
+  // predates the route would also ignore baseSha and parent the commit
+  // wherever it used to (the #137 silent revert), so that is a refusal too,
+  // before anything is uploaded.
+  const preflight = async (
+    service: string, ref: RepoRef, branch: string, baseSha: string,
+  ): Promise<CommitBaseResult> => {
+    const plan = await manager.client().forgeCommitBase(service, ref, { branch, baseSha });
+    if (!plan) {
+      throw new Error(`this forge proxy predates base pinning (#137): it would ignore base ${baseSha} `
+        + "and could build the commit on another parent. Nothing was written; the proxy must be "
+        + "updated (redeployed) before delivering with a pinned base");
+    }
+    return plan;
+  };
+  // After the write, every doubt is an explicit warning, never plain success:
+  // an unconfirmed parent (the proxy reported none), a parent other than the
+  // preflight's answer (the branch moved in between), and a branch that was
+  // fast-forwarded onto the base past where it was.
+  const parentWarnings = (
+    result: CommitResult, baseSha: string, plan: CommitBaseResult,
+  ): string[] => {
+    const out: string[] = [];
+    if (!result.parentSha) {
+      out.push(`the proxy did not confirm the commit's parent, so base ${baseSha} may have been `
+        + `ignored: check that ${result.sha}'s parent is ${plan.parentSha} before opening a PR`);
+    } else if (result.parentSha !== plan.parentSha) {
+      out.push(`commit ${result.sha} was built on ${result.parentSha}, not on ${plan.parentSha} as `
+        + `planned for base ${baseSha} (the branch moved meanwhile): check the branch before opening a PR`);
+    }
+    if (result.fastForwardedFrom) {
+      out.push(`the branch was fast-forwarded from ${result.fastForwardedFrom} onto base ${baseSha} `
+        + "before the commit, so it (and any open PR on it) now also holds the commits in between");
+    }
+    return out;
+  };
+  // Joins onto any warning the result already carries; never replaces it.
+  const withWarnings = <T extends object>(result: T, warnings: string[]): T & { warning?: string } => {
+    const prior = (result as { warning?: unknown }).warning;
+    const all = [...(typeof prior === "string" && prior ? [prior] : []), ...warnings];
+    return all.length > 0 ? { ...result, warning: all.join("; ") } : result;
+  };
 
   return {
     ensureIdentity(args: { require?: string[] } = {}) {
@@ -329,7 +375,7 @@ export function makeTools(
 
     async forgeCommit(args: {
       service?: string; owner: string; repo: string; branch: string;
-      message: string; files: ForgeCommitFile[];
+      message: string; files: ForgeCommitFile[]; baseSha?: string;
     }) {
       try {
         const service = args.service ?? "github";
@@ -341,15 +387,25 @@ export function makeTools(
         }
         const withMode = <C extends object>(c: C, f: ForgeCommitFile) =>
           (f.mode !== undefined ? { ...c, mode: f.mode } : c);
+        const { baseSha } = args;
+        if (baseSha !== undefined && !isFullSha(baseSha)) {
+          return { error: `baseSha must be a full 40-character lowercase hex commit SHA, got "${baseSha}"` };
+        }
+        const plan = baseSha ? await preflight(service, ref, args.branch, baseSha) : undefined;
+        const pinned = baseSha ? { baseSha } : {};
+        // Both checks report; their warnings are joined, never overwritten.
+        const done = (r: CommitResult) => withModeCheck(
+          baseSha && plan ? withWarnings(r, parentWarnings(r, baseSha, plan)) : r, args.files);
         // Small-path back-compat: an all-inline change still routes through the
         // original /commit path, byte-for-byte the old behavior.
         const allInline = args.files.every((f) =>
           typeof f.content === "string" && f.contentPath === undefined && f.deleted !== true);
         if (allInline) {
-          return withModeCheck(await manager.client().forgeCommit(service, ref, {
+          return done(await manager.client().forgeCommit(service, ref, {
             branch: args.branch, message: args.message,
             files: args.files.map((f) => withMode({ path: f.path, content: f.content as string }, f)),
-          }), args.files);
+            ...pinned,
+          }));
         }
         const changes: CommitChange[] = [];
         for (const f of args.files) {
@@ -366,9 +422,9 @@ export function makeTools(
             return { error: `file "${f.path}" needs one of content, contentPath, or deleted:true` };
           }
         }
-        return withModeCheck(await manager.client().forgeCommitChanges(service, ref, {
-          branch: args.branch, message: args.message, changes,
-        }), args.files);
+        return done(await manager.client().forgeCommitChanges(service, ref, {
+          branch: args.branch, message: args.message, changes, ...pinned,
+        }));
       } catch (err) {
         return { error: (err as Error).message };
       }
@@ -390,12 +446,25 @@ export function makeTools(
         const realDir = env.resolvePath(env.cwd(), args.dir);
         const inside = (await env.git(["rev-parse", "--is-inside-work-tree"], realDir)).trim();
         if (inside !== "true") return { error: `not a git repository: ${args.dir}` };
+        // #137: resolve base ONCE to a full commit SHA. That one SHA drives
+        // both the local diff and the proxy's parent pinning, so a ref that
+        // moves mid-delivery (origin/main after a fetch) cannot split them.
+        let baseSha = "";
+        try {
+          baseSha = (await env.git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", `${args.base}^{commit}`], realDir)).trim();
+        } catch { /* reported below */ }
+        if (!isFullSha(baseSha)) {
+          return { error: `base "${args.base}" does not name a commit in ${args.dir}` };
+        }
+        // The tree the delivered commit should end up with (compared after).
+        const localTree = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
         // --raw carries each path's old and new mode (#157), so a mode-only
         // change is delivered too; -z leaves paths unquoted; --no-renames
         // makes every path a plain A/M/D/T we can read or delete. base..HEAD
         // delivers the committed branch relative to base.
         const out = await env.git(
-          ["diff", "--raw", "--no-renames", "-z", `${args.base}..HEAD`], realDir);
+          ["diff", "--raw", "--no-renames", "-z", `${baseSha}..HEAD`], realDir);
         // Records are ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0".
         // Every path is parsed and its mode checked BEFORE any read or blob
         // upload, so a refused path leaves nothing behind.
@@ -417,6 +486,9 @@ export function makeTools(
           if (typeof mode !== "string") return mode;
           plan.push({ path, mode });
         }
+        if (plan.length === 0) return { error: `no changes to deliver between ${args.base} and HEAD` };
+        // Before any blob upload: a refused base writes nothing.
+        const basePlan = await preflight(service, ref, args.branch, baseSha);
         const changes: CommitChange[] = [];
         for (const p of plan) {
           if ("deleted" in p) {
@@ -428,12 +500,33 @@ export function makeTools(
           const base64 = (await env.readInside(realDir, p.path)).toString("base64");
           changes.push({ ...(await streamedAdd(service, ref, p.path, base64)), mode: p.mode });
         }
-        if (changes.length === 0) {
-          return { error: `no changes to deliver between ${args.base} and HEAD` };
+        const result = await manager.client().forgeCommitChanges(service, ref, {
+          branch: args.branch, message: args.message, changes, baseSha,
+        });
+        const warnings = parentWarnings(result, baseSha, basePlan);
+        // base..HEAD only carries paths that differ from the base. On an
+        // existing branch, a path the branch holds but the local HEAD no
+        // longer differs on (reverted to its base content, or removed again
+        // since the last push) keeps the branch's version; and a stale base,
+        // older than the one the branch was delivered from, rewrites touched
+        // files without the upstream changes in between. Either way the trees
+        // differ, so say so. GitLab reports no tree: there, any parent other
+        // than the base itself is the case to check by hand.
+        if (result.treeSha) {
+          if (result.treeSha !== localTree) {
+            warnings.push(`the delivered commit's tree ${result.treeSha} differs from your local HEAD `
+              + `tree ${localTree}: the branch holds content your HEAD does not (a file reverted or `
+              + "removed since the last push, or a stale base older than the branch's); compare "
+              + "them before opening a PR");
+          }
+        } else if (result.parentSha && result.parentSha !== baseSha) {
+          warnings.push(`the forge reports no tree id, so this tool cannot compare trees, and the commit `
+            + `was built on ${result.parentSha}, not on base ${baseSha}: check that the branch holds `
+            + "exactly your local HEAD's content before opening a PR");
         }
-        return withModeCheck(await manager.client().forgeCommitChanges(service, ref, {
-          branch: args.branch, message: args.message, changes,
-        }), plan.filter((p): p is { path: string; mode: FileMode } => "mode" in p));
+        // Joined with the mode check's warning, never overwritten.
+        return withModeCheck(withWarnings(result, warnings),
+          plan.filter((p): p is { path: string; mode: FileMode } => "mode" in p));
       } catch (err) {
         return { error: (err as Error).message };
       }
