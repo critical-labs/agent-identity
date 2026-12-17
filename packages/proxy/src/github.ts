@@ -773,8 +773,8 @@ export class GithubForge implements Forge {
         "GET", `${r}/git/commits/${baseHead}`, actor.name, undefined, true)).tree.sha;
     } catch (err) {
       if (err instanceof ForgeError && err.kind === "not_found") {
-        throw refuse(`the base head ${baseHead} is not reachable from the fork; run forge_sync on `
-          + `${ref.owner}/${ref.name} branch ${pr.base.ref}, then retry`);
+        throw new ForgeError("base_not_found", `cannot merge the base into ${name}: the base head ${baseHead} `
+          + `is not reachable from the fork; run forge_sync on ${ref.owner}/${ref.name} branch ${pr.base.ref}, then retry`);
       }
       throw err;
     }

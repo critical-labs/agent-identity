@@ -219,12 +219,12 @@ describe("GithubForge.mergeBase (#156)", () => {
     expect(writes(calls)).toHaveLength(0);
   });
 
-  it("refuses, naming forge_sync, when the base head is not readable from the fork", async () => {
+  it("refuses as base_not_found, naming forge_sync, when the base head is not readable from the fork", async () => {
     const { fn, calls } = makeFetch(routes({
       [`GET ${FORK}/git/commits/${BASE}`]: { status: 404, json: { message: "Not Found" } },
     }));
     await expect(new GithubForge({ credentials, fetch: fn }).mergeBase(fork, spec(), actor))
-      .rejects.toMatchObject({ kind: "invalid", message: expect.stringContaining("forge_sync") });
+      .rejects.toMatchObject({ kind: "base_not_found", message: expect.stringContaining("forge_sync") });
     expect(writes(calls)).toHaveLength(0);
   });
 

@@ -228,8 +228,9 @@ So every refusal comes before anything is written:
   100 pull requests is read; if it is full, the call refuses rather than
   report none (without `base`, it asks for `base`).
 - The branch is already up to date, or has no commits of its own.
-- The base head is not reachable from the fork. Run `forge_sync` on the
-  fork's base branch, then retry.
+- The base head is not reachable from the fork: a 409 `base_not_found`,
+  as for a delivery. Run `forge_sync` on the fork's base branch, then
+  retry.
 - A path the merge writes is a symlink, submodule or directory in the base
   tree. Forge commits write regular files only.
 - The merge would drop changes the pull request made: paths the agent did
