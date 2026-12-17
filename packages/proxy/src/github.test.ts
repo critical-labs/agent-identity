@@ -94,6 +94,7 @@ describe("GithubForge.createCommit", () => {
   const routes = {
     [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
     [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+    [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
     [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
     [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "https://github.com/o/r/commit/commit1" } },
     [`PATCH ${B}/git/refs/heads/main`]: { json: { object: { sha: "commit1" } } },
@@ -108,7 +109,7 @@ describe("GithubForge.createCommit", () => {
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
     expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
-      parentSha: "head1", treeSha: "tree1" });
+      parentSha: "head1", treeSha: "tree1", modeChanges: [] });
 
     const treeCall = calls.find((c) => c.url.endsWith("/git/trees"))!;
     expect(JSON.parse(treeCall.init.body as string)).toEqual({
@@ -152,6 +153,7 @@ describe("GithubForge.createCommit branch auto-create", () => {
       [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "defhead" } } },
       [`POST ${B}/git/refs`]: { status: 201, json: { ref: "refs/heads/feat-x", object: { sha: "defhead" } } },
       [`GET ${B}/git/commits/defhead`]: { json: { tree: { sha: "tree0" } } },
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
       [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
       [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "https://github.com/o/r/commit/commit1" } },
       [`PATCH ${B}/git/refs/heads/feat-x`]: { json: { object: { sha: "commit1" } } },
@@ -159,7 +161,7 @@ describe("GithubForge.createCommit branch auto-create", () => {
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
     expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
-      parentSha: "defhead", treeSha: "tree1" });
+      parentSha: "defhead", treeSha: "tree1", modeChanges: [] });
 
     const refCreate = calls.findIndex((c) => c.url.endsWith("/git/refs") && c.init.method === "POST");
     expect(refCreate).toBeGreaterThan(-1);
@@ -180,7 +182,9 @@ describe("GithubForge.createCommit branch auto-create", () => {
       [`GET ${B}`]: { json: { default_branch: "main" } },
       [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "defhead" } } },
       [`POST ${B}/git/refs`]: { status: 422, json: { message: "Reference already exists" } },
+      [`GET ${B}/git/commits/defhead`]: { json: { tree: { sha: "tree0" } } },
       [`GET ${B}/git/commits/racedhead`]: { json: { tree: { sha: "tree0" } } },
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
       [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
       [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "https://github.com/o/r/commit/commit1" } },
       [`PATCH ${B}/git/refs/heads/feat-x`]: { json: { object: { sha: "commit1" } } },
@@ -188,7 +192,7 @@ describe("GithubForge.createCommit branch auto-create", () => {
     const forge = new GithubForge({ credentials, fetch: fn });
     const result = await forge.createCommit({ owner: "o", name: "r" }, spec, actor);
     expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
-      parentSha: "racedhead", treeSha: "tree1" });
+      parentSha: "racedhead", treeSha: "tree1", modeChanges: [] });
     const commitPost = calls.find((c) => c.url.endsWith("/git/commits") && c.init.method === "POST")!;
     expect(JSON.parse(commitPost.init.body as string).parents).toEqual(["racedhead"]);
   });
@@ -234,6 +238,7 @@ describe("GithubForge.commitChanges", () => {
   const baseRoutes = {
     [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
     [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+    [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
     [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
     [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "https://github.com/o/r/commit/commit1" } },
     [`PATCH ${B}/git/refs/heads/main`]: { json: { object: { sha: "commit1" } } },
@@ -251,7 +256,7 @@ describe("GithubForge.commitChanges", () => {
       ],
     }, actor);
     expect(result).toEqual({ sha: "commit1", url: "https://github.com/o/r/commit/commit1",
-      parentSha: "head1", treeSha: "tree1" });
+      parentSha: "head1", treeSha: "tree1", modeChanges: [] });
 
     const treeCall = calls.find((c) => c.url.endsWith("/git/trees"))!;
     expect(JSON.parse(treeCall.init.body as string)).toEqual({
@@ -279,6 +284,7 @@ describe("GithubForge.commitChanges", () => {
       [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "defhead" } } },
       [`POST ${B}/git/refs`]: { status: 201, json: { object: { sha: "defhead" } } },
       [`GET ${B}/git/commits/defhead`]: { json: { tree: { sha: "tree0" } } },
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
       [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
       [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
       [`PATCH ${B}/git/refs/heads/feat-x`]: { json: {} },
@@ -316,6 +322,8 @@ describe("GithubForge pinned base (#137)", () => {
     calls.filter((c) => (c.init.method ?? "GET") !== "GET");
   const commitTail = (parent: string, branch: string) => ({
     [`GET ${B}/git/commits/${parent}`]: { json: { tree: { sha: "tree0" } } },
+    // #157: each written path's mode is read from the parent's tree.
+    [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
     [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
     [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
     [`PATCH ${B}/git/refs/heads/${branch}`]: { json: {} },
@@ -983,6 +991,7 @@ describe("GithubForge commit-path vs PAT-path token selection (issue #120)", () 
     const { fn, calls } = makeFetch({
       [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
       [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+      [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
       [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
       [`POST ${B}/git/commits`]: { json: { sha: "c1", html_url: "u" } },
       [`PATCH ${B}/git/refs/heads/main`]: { json: {} },
@@ -1040,6 +1049,7 @@ describe("GithubForge commit signing (issue #120)", () => {
   const routes = {
     [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
     [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+    [`GET ${B}/git/trees/tree0`]: { json: { tree: [] } },
     [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
     [`POST ${B}/git/commits`]: { json: { sha: "c1", html_url: "u" } },
     [`PATCH ${B}/git/refs/heads/main`]: { json: {} },
@@ -1153,5 +1163,176 @@ describe("GithubForge.repoVisibility", () => {
     await expect(new GithubForge({ credentials, fetch: fn })
       .repoVisibility({ owner: "o", name: "r" }, actor))
       .rejects.toMatchObject({ kind: "not_found" });
+  });
+});
+
+describe("GithubForge file modes (#157)", () => {
+  // tree0 is the branch head's root tree: bin/ (a tree), run.sh (100755),
+  // plain.txt (100644), link (a symlink), vendor/lib (a submodule).
+  const trees = {
+    [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", truncated: false, tree: [
+      { path: "bin", mode: "040000", type: "tree", sha: "t-bin" },
+      { path: "run.sh", mode: "100755", type: "blob", sha: "b-run" },
+      { path: "plain.txt", mode: "100644", type: "blob", sha: "b-plain" },
+      { path: "link", mode: "120000", type: "blob", sha: "b-link" },
+      { path: "vendor", mode: "040000", type: "tree", sha: "t-vendor" },
+    ] } },
+    [`GET ${B}/git/trees/t-bin`]: { json: { sha: "t-bin", truncated: false, tree: [
+      { path: "tool", mode: "100755", type: "blob", sha: "b-tool" },
+    ] } },
+    [`GET ${B}/git/trees/t-vendor`]: { json: { sha: "t-vendor", truncated: false, tree: [
+      { path: "lib", mode: "160000", type: "commit", sha: "c-lib" },
+    ] } },
+  };
+  const routes = {
+    [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
+    [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+    ...trees,
+    [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
+    [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
+    [`PATCH ${B}/git/refs/heads/main`]: { json: {} },
+  };
+  const ref = { owner: "o", name: "r" };
+  const treeEntries = (calls: { url: string; init: RequestInit }[]) =>
+    JSON.parse(calls.find((c) => c.url.endsWith("/git/trees") && c.init.method === "POST")!
+      .init.body as string).tree;
+  const writes = (calls: { url: string; init: RequestInit }[]) =>
+    calls.filter((c) => (c.init.method ?? "GET") !== "GET");
+
+  it("writes a new path with the mode given and reports it", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const result = await forge.commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [{ path: "bin/new.sh", blobSha: "b-new", mode: "100755" }],
+    }, actor);
+    expect(treeEntries(calls)).toEqual([
+      { path: "bin/new.sh", mode: "100755", type: "blob", sha: "b-new" },
+    ]);
+    expect(result.modeChanges).toEqual([{ path: "bin/new.sh", from: null, to: "100755" }]);
+  });
+
+  it("keeps an existing 100755 file executable when no mode is given", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const result = await forge.commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [
+        { path: "run.sh", blobSha: "b2" },
+        { path: "bin/tool", content: "x" },
+        { path: "plain.txt", blobSha: "b3" },
+        { path: "fresh.txt", blobSha: "b4" },
+      ],
+    }, actor);
+    expect(treeEntries(calls)).toEqual([
+      { path: "run.sh", mode: "100755", type: "blob", sha: "b2" },
+      { path: "bin/tool", mode: "100755", type: "blob", content: "x" },
+      { path: "plain.txt", mode: "100644", type: "blob", sha: "b3" },
+      { path: "fresh.txt", mode: "100644", type: "blob", sha: "b4" },
+    ]);
+    expect(result.modeChanges).toEqual([]);
+  });
+
+  it("applies an explicit mode over the current one and reports both directions", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const result = await forge.commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [
+        { path: "run.sh", blobSha: "b-run", mode: "100644" },
+        { path: "plain.txt", blobSha: "b-plain", mode: "100755" },
+      ],
+    }, actor);
+    expect(treeEntries(calls)).toEqual([
+      { path: "run.sh", mode: "100644", type: "blob", sha: "b-run" },
+      { path: "plain.txt", mode: "100755", type: "blob", sha: "b-plain" },
+    ]);
+    expect(result.modeChanges).toEqual([
+      { path: "run.sh", from: "100755", to: "100644" },
+      { path: "plain.txt", from: "100644", to: "100755" },
+    ]);
+  });
+
+  it("honours a mode on the inline createCommit path too", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const result = await forge.createCommit(ref, {
+      branch: "main", message: "m",
+      files: [{ path: "go.sh", content: "#!/bin/sh\n", mode: "100755" }, { path: "run.sh", content: "y" }],
+    }, actor);
+    expect(treeEntries(calls)).toEqual([
+      { path: "go.sh", mode: "100755", type: "blob", content: "#!/bin/sh\n" },
+      { path: "run.sh", mode: "100755", type: "blob", content: "y" },
+    ]);
+    expect(result.modeChanges).toEqual([{ path: "go.sh", from: null, to: "100755" }]);
+  });
+
+  it("reads no tree for a deletion-only commit", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    const result = await forge.commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "link", deleted: true }],
+    }, actor);
+    expect(calls.some((c) => /\/git\/trees\/tree0$/.test(c.url))).toBe(false);
+    expect(result.modeChanges).toEqual([]);
+  });
+
+  it.each([
+    ["link", /symlink/],
+    ["vendor/lib", /submodule/],
+    ["bin", /directory/],
+  ])("refuses to write over %s before any write", async (path, msg) => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path, blobSha: "b" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid", message: expect.stringMatching(msg) });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("refuses when a truncated listing cannot say what the path is", async () => {
+    const { fn, calls } = makeFetch({
+      ...routes,
+      [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", truncated: true, tree: [] } },
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "x.sh", blobSha: "b", mode: "100755" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid", message: expect.stringMatching(/truncated/) });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("checks modes against the default head and creates no branch when it refuses", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      [`GET ${B}`]: { json: { default_branch: "main" } },
+      [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
+      [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+      ...trees,
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, {
+      branch: "feat-x", message: "m", changes: [{ path: "link", blobSha: "b" }],
+    }, actor)).rejects.toMatchObject({ kind: "invalid" });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it("keeps a missing branch's default-head mode when it creates the branch", async () => {
+    const { fn, calls } = makeFetch({
+      [`GET ${B}/git/ref/heads/feat-x`]: { status: 404, json: { message: "Not Found" } },
+      [`GET ${B}`]: { json: { default_branch: "main" } },
+      [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
+      [`POST ${B}/git/refs`]: { status: 201, json: {} },
+      [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+      ...trees,
+      [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
+      [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
+      [`PATCH ${B}/git/refs/heads/feat-x`]: { json: {} },
+    });
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await forge.commitChanges(ref, {
+      branch: "feat-x", message: "m", changes: [{ path: "run.sh", blobSha: "b" }],
+    }, actor);
+    expect(treeEntries(calls)).toEqual([{ path: "run.sh", mode: "100755", type: "blob", sha: "b" }]);
   });
 });

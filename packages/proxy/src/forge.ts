@@ -2,7 +2,7 @@ import type {
   BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
   CommitChangesSpec, CommitResult, CommitSpec,
   ForgeProvisionResult, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec,
-  PrResult, PrSpec, PrUpdateSpec,
+  MergeBaseCheckResult, MergeBaseCheckSpec, MergeBaseResult, MergeBaseSpec, PrResult, PrSpec, PrUpdateSpec,
   RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 
@@ -14,11 +14,16 @@ export interface Author {
 }
 
 export type ForgeErrorKind =
+  | "merge_incomplete"
   | "not_found" | "forbidden" | "non_fast_forward" | "rate_limited"
   | "upstream_auth" | "invalid" | "not_provisioned" | "fork_diverged"
   | "base_not_found" | "base_conflict";
 
 const STATUS: Record<ForgeErrorKind, number> = {
+  // A merge (#156) that would drop pull-request changes the caller neither
+  // sent nor listed as resolved, or whose check was cut short. Nothing was
+  // written; the remedy is in the caller's request, so a conflict.
+  merge_incomplete: 409,
   not_found: 404,
   forbidden: 403,
   non_fast_forward: 409,
@@ -121,6 +126,20 @@ export interface Forge {
    *  the shared fork account, outside the authored-and-signed commit path.
    *  The agent starts a new branch instead. */
   syncFork(ref: RepoRef, branch: string, actor: Author): Promise<SyncResult>;
+  /** Bring a PR branch of the identity's FORK up to date with its base by
+   *  ONE two-parent merge commit (#156). `ref` names the fork; the proxy
+   *  policy pins it exactly like a commit. Both parents are derived by the
+   *  adapter (branch head; head of the open PR's base branch on the fork's
+   *  parent), never taken from the caller, whose `baseSha`/`headSha` only
+   *  pin what it merged against. Every refusal comes before the first write;
+   *  the commit goes through the same authored-and-signed path as a commit,
+   *  and the ref update is never forced. Adapters that cannot do this refuse
+   *  with ForgeError("invalid") before any call. */
+  mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author): Promise<MergeBaseResult>;
+  /** The read-only dry run of mergeBase (#156): every read and refusal of
+   *  the write, from the changed paths only, so a client runs it before
+   *  uploading any blob. Writes nothing. */
+  mergeBaseCheck(ref: RepoRef, spec: MergeBaseCheckSpec, actor: Author): Promise<MergeBaseCheckResult>;
   /** The repo's ACTUAL visibility on the forge right now. Adapters answer
    *  "public" ONLY for a world-readable repo; private, internal, and
    *  malformed upstream payloads all collapse to "private". The proxy uses

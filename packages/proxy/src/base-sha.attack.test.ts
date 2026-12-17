@@ -52,6 +52,7 @@ function githubNet() {
     const path = url.pathname;
     if (method === "GET" && path.includes("/git/ref/heads/")) return json({ message: "Not Found" }, 404);
     if (method === "GET" && path.includes("/git/commits/")) return json({ tree: { sha: "t0" } });
+    if (method === "GET" && path.includes("/git/trees/")) return json({ tree: [] });
     if (method === "POST" && path.endsWith("/git/refs")) return json({ ref: "r" }, 201);
     if (method === "POST" && path.endsWith("/git/trees")) return json({ sha: "t1" });
     if (method === "POST" && path.endsWith("/git/commits")) return json({ sha: "c1", html_url: "u" });

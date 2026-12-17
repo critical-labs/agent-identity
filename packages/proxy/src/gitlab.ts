@@ -1,8 +1,9 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitBaseResult, CommitBaseSpec,
   CommitChangesSpec, CommitResult, CommitSpec,
-  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
-  RepoInfo, RepoRef, RepoVisibility, SyncResult,
+  FileMode, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, MergeBaseCheckResult,
+  MergeBaseCheckSpec, MergeBaseResult, MergeBaseSpec,
+  ModeChange, PrResult, PrSpec, PrUpdateSpec, RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 import {
   ForgeError, type Author, type CredentialStore, type Forge,
@@ -13,6 +14,15 @@ import { withProxyFooters } from "./pr-footers.js";
 
 /** Upper bound on label-list pages read per issue write (100 per page). */
 const LABEL_PAGES = 10;
+
+/** Upper bound on tree-listing pages read per directory when resolving file
+ *  modes (#157, 100 entries per page). A path not found within the cap is
+ *  refused rather than read as new, so a mode is never silently defaulted. */
+const TREE_PAGES = 50;
+
+/** One add/modify before its mode is resolved: the action's content fields
+ *  (inline text, or base64 with `encoding`) and the mode the caller gave. */
+type FileWrite = { path: string; fields: Record<string, unknown>; mode?: FileMode };
 
 /** The parts of a GitLab issue payload the issue ops read. */
 interface GitlabIssue {
@@ -93,18 +103,6 @@ export class GitlabForge implements Forge {
     return new ForgeError("invalid", `gitlab ${res.status}: ${text.slice(0, 200)}`, res.status);
   }
 
-  private async fileExists(project: string, filePath: string, branch: string, agentId: string): Promise<boolean> {
-    try {
-      await this.gl("GET",
-        `/projects/${project}/repository/files/${encodeURIComponent(filePath)}?ref=${encodeURIComponent(branch)}`,
-        agentId);
-      return true;
-    } catch (err) {
-      if (err instanceof ForgeError && err.kind === "not_found") return false;
-      throw err;
-    }
-  }
-
   async getRepo(ref: RepoRef, actor: Author): Promise<RepoInfo> {
     const p = this.project(ref);
     const proj = await this.gl<{ default_branch: string }>("GET", `/projects/${p}`, actor.name);
@@ -124,26 +122,20 @@ export class GitlabForge implements Forge {
     }
   }
 
-  /** Auto-create a missing target branch from the project's OWN default
-   *  branch (issue #93) so a fresh fork needs no raw-PAT branch setup. Runs
-   *  only inside createCommit, which the proxy policy-gates before any call. */
-  private async ensureBranch(project: string, branch: string, agentId: string): Promise<void> {
-    if (await this.branchExists(project, branch, agentId)) return;
+  /** The ref a commit to `branch` builds on, read WITHOUT creating the branch
+   *  (#157): a missing branch reads as the project's OWN default branch and is
+   *  created (issue #93) only after every refusal has had its chance. An
+   *  empty project (fresh fork still importing) has no default branch yet —
+   *  surface the existing retryable not_found, not a new error class. */
+  private async peekBranch(
+    project: string, branch: string, agentId: string,
+  ): Promise<{ ref: string; missing: boolean }> {
+    if (await this.branchExists(project, branch, agentId)) return { ref: branch, missing: false };
     const proj = await this.gl<{ default_branch: string | null }>(
       "GET", `/projects/${project}`, agentId);
-    // An empty project (fresh fork still importing) has no default branch yet
-    // — surface the existing retryable not_found, not a new error class.
     if (!proj.default_branch)
       throw new ForgeError("not_found", "project has no default branch yet", 404);
-    try {
-      await this.gl("POST", `/projects/${project}/repository/branches`, agentId,
-        { branch, ref: proj.default_branch });
-    } catch (err) {
-      // The branch appeared between check and create — commit onto it as-is.
-      if (err instanceof ForgeError && (err.upstream === 400 || err.upstream === 409)
-        && /already exists/i.test(err.message)) return;
-      throw err;
-    }
+    return { ref: proj.default_branch, missing: true };
   }
 
   /** #137: where a commit pinned to `baseSha` goes, reads only. A missing
@@ -186,54 +178,163 @@ export class GitlabForge implements Forge {
         + "work on the branch. Deliver to a new branch from the base instead");
   }
 
-  /** Get the branch ready for a commit: without a pinned base, auto-create it
-   *  as before (#93); with one (#137), plan the parent. Returns the ref that
-   *  file probes read and, for a new branch, the `start_sha` to post. */
-  private async prepareBranch(
-    project: string, branch: string, agentId: string, baseSha?: string,
-  ): Promise<{ probeRef: string; startSha?: string }> {
-    if (!baseSha) {
-      await this.ensureBranch(project, branch, agentId);
-      return { probeRef: branch };
-    }
-    const plan = await this.planBase(project, branch, baseSha, agentId);
-    return plan.head === undefined ? { probeRef: baseSha, startSha: baseSha } : { probeRef: branch };
-  }
-
   async commitBase(ref: RepoRef, spec: CommitBaseSpec, actor: Author): Promise<CommitBaseResult> {
     const plan = await this.planBase(this.project(ref), spec.branch, spec.baseSha, actor.name);
     return { parentSha: plan.parentSha, branchExists: plan.head !== undefined };
   }
 
-  /** Post the commit with authorship FORCED to the acting identity. The
-   *  namespace pin (fork-namespace policy) and app-layer validation run in
-   *  the proxy BEFORE this adapter is reached, so a rejected target writes
-   *  nothing. */
-  private async postCommit(
+  /** Create the missing branch from `from`. Returns false when it appeared
+   *  between check and create, so the caller commits onto it as-is. Runs only
+   *  inside a commit, which the proxy policy-gates before any call. */
+  private async createBranch(project: string, branch: string, from: string, agentId: string): Promise<boolean> {
+    try {
+      await this.gl("POST", `/projects/${project}/repository/branches`, agentId,
+        { branch, ref: from });
+      return true;
+    } catch (err) {
+      if (err instanceof ForgeError && (err.upstream === 400 || err.upstream === 409)
+        && /already exists/i.test(err.message)) return false;
+      throw err;
+    }
+  }
+
+  /** The current mode and type of each path at `ref`, or null for a path that
+   *  does not exist (#157). One paged, non-recursive tree read per parent
+   *  directory; a directory that does not exist reads as empty. */
+  private async currentEntries(
+    project: string, ref: string, paths: string[], agentId: string,
+  ): Promise<Map<string, { mode: string; type: string } | null>> {
+    type Entry = { name: string; mode: string; type: string };
+    const dirs = new Map<string, Promise<{ entries: Entry[]; complete: boolean }>>();
+    const listDir = async (dir: string) => {
+      const entries: Entry[] = [];
+      for (let page = 1; page <= TREE_PAGES; page++) {
+        let batch: Entry[];
+        try {
+          batch = await this.gl<Entry[]>("GET",
+            `/projects/${project}/repository/tree?ref=${encodeURIComponent(ref)}`
+            + `${dir ? `&path=${encodeURIComponent(dir)}` : ""}&per_page=100&page=${page}`, agentId);
+        } catch (err) {
+          if (err instanceof ForgeError && err.kind === "not_found" && page === 1)
+            return { entries, complete: true };
+          throw err;
+        }
+        entries.push(...batch);
+        if (batch.length < 100) return { entries, complete: true };
+      }
+      return { entries, complete: false };
+    };
+    const out = new Map<string, { mode: string; type: string } | null>();
+    for (const path of paths) {
+      const slash = path.lastIndexOf("/");
+      const dir = slash === -1 ? "" : path.slice(0, slash);
+      const name = path.slice(slash + 1);
+      let listing = dirs.get(dir);
+      if (!listing) { listing = listDir(dir); dirs.set(dir, listing); }
+      const { entries, complete } = await listing;
+      const e = entries.find((x) => x.name === name);
+      if (!e && !complete) {
+        throw new ForgeError("invalid",
+          `cannot determine the current mode of ${path}: its directory is too large to list`, 422);
+      }
+      out.set(path, e ? { mode: e.mode, type: e.type } : null);
+    }
+    return out;
+  }
+
+  /** The commit actions for a set of writes and deletions, with each write's
+   *  mode resolved (#157): the mode given, else the path's current mode, else
+   *  100644. GitLab's `create` takes execute_filemode directly; an `update`
+   *  keeps the file's mode, so a changed mode adds a `chmod` action for the
+   *  same path. A path that is currently a symlink, submodule or directory
+   *  is refused — the proxy writes regular files only. */
+  private async actionsFor(
+    project: string, ref: string, changes: (FileWrite | { path: string; deleted: true })[],
+    agentId: string,
+  ): Promise<{ actions: Record<string, unknown>[]; modeChanges: ModeChange[] }> {
+    const writes = changes.filter((c): c is FileWrite => !("deleted" in c));
+    const current = writes.length === 0
+      ? new Map<string, { mode: string; type: string } | null>()
+      : await this.currentEntries(project, ref, writes.map((w) => w.path), agentId);
+    const actions: Record<string, unknown>[] = [];
+    const modeChanges: ModeChange[] = [];
+    for (const c of changes) {
+      if ("deleted" in c) {
+        actions.push({ action: "delete", file_path: c.path });
+        continue;
+      }
+      const cur = current.get(c.path) ?? null;
+      if (cur && cur.mode !== "100644" && cur.mode !== "100755") {
+        const what = cur.mode === "120000" ? "a symlink"
+          : cur.mode === "160000" || cur.type === "commit" ? "a submodule"
+          : cur.type === "tree" ? "a directory" : `mode ${cur.mode}`;
+        throw new ForgeError("invalid",
+          `${c.path} is ${what} on the branch; forge commits write regular files only`, 422);
+      }
+      const from = (cur?.mode ?? null) as FileMode | null;
+      const mode: FileMode = c.mode ?? from ?? "100644";
+      // A new path counts as 100644 before: only a new 100755 path is reported.
+      if (mode !== (from ?? "100644")) modeChanges.push({ path: c.path, from, to: mode });
+      if (!cur) {
+        actions.push({
+          action: "create", file_path: c.path, ...c.fields,
+          ...(mode === "100755" ? { execute_filemode: true } : {}),
+        });
+      } else {
+        actions.push({ action: "update", file_path: c.path, ...c.fields });
+        if (mode !== from) {
+          actions.push({ action: "chmod", file_path: c.path, execute_filemode: mode === "100755" });
+        }
+      }
+    }
+    return { actions, modeChanges };
+  }
+
+  /** Resolve modes, create a missing branch, and post the commit with
+   *  authorship FORCED to the acting identity. The namespace pin
+   *  (fork-namespace policy) and app-layer validation run in the proxy
+   *  BEFORE this adapter is reached, and every mode and base refusal
+   *  happens before the branch is created, so a rejected commit writes
+   *  nothing. With a pinned base (#137) the parent is planned first; a
+   *  missing branch is not created separately but by the commit itself
+   *  (`start_sha`), and modes resolve against the base's tree. */
+  private async commitActions(
     p: string, branch: string, message: string,
-    actions: Record<string, unknown>[], actor: Author, startSha?: string,
+    changes: (FileWrite | { path: string; deleted: true })[], actor: Author, baseSha?: string,
   ): Promise<CommitResult> {
+    let resolved: Awaited<ReturnType<GitlabForge["actionsFor"]>>;
+    let startSha: string | undefined;
+    if (baseSha) {
+      const plan = await this.planBase(p, branch, baseSha, actor.name);
+      if (plan.head === undefined) startSha = baseSha;
+      resolved = await this.actionsFor(p, plan.head === undefined ? baseSha : branch, changes, actor.name);
+    } else {
+      const peek = await this.peekBranch(p, branch, actor.name);
+      resolved = await this.actionsFor(p, peek.ref, changes, actor.name);
+      if (peek.missing && !(await this.createBranch(p, branch, peek.ref, actor.name))) {
+        // Raced: the branch appeared meanwhile; resolve against it instead.
+        resolved = await this.actionsFor(p, branch, changes, actor.name);
+      }
+    }
     const commit = await this.gl<{ id: string; web_url: string; parent_ids?: string[] }>(
       "POST", `/projects/${p}/repository/commits`, actor.name, {
         branch, commit_message: message,
         author_name: actor.name, author_email: actor.email,
-        actions,
         ...(startSha ? { start_sha: startSha } : {}),
+        actions: resolved.actions,
       });
     // GitLab exposes no tree id, so treeSha stays absent here (#137).
     const parentSha = commit.parent_ids?.[0];
-    return { sha: commit.id, url: commit.web_url, ...(parentSha ? { parentSha } : {}) };
+    return {
+      sha: commit.id, url: commit.web_url, ...(parentSha ? { parentSha } : {}),
+      modeChanges: resolved.modeChanges,
+    };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
-    const p = this.project(ref);
-    const { probeRef, startSha } = await this.prepareBranch(p, spec.branch, actor.name, spec.baseSha);
-    const actions: Record<string, unknown>[] = [];
-    for (const f of spec.files) {
-      const exists = await this.fileExists(p, f.path, probeRef, actor.name);
-      actions.push({ action: exists ? "update" : "create", file_path: f.path, content: f.content });
-    }
-    return this.postCommit(p, spec.branch, spec.message, actions, actor, startSha);
+    return this.commitActions(this.project(ref), spec.branch, spec.message,
+      spec.files.map((f) => ({ path: f.path, fields: { content: f.content }, mode: f.mode })), actor,
+      spec.baseSha);
   }
 
   /** GitLab's commits API carries content inline, so there is no separate
@@ -249,31 +350,22 @@ export class GitlabForge implements Forge {
 
   /** Size-agnostic commit via the commits API actions array (#118). Each
    *  add/modify carries base64 `content` (encoding:"base64"); create vs
-   *  update is probed per file exactly as createCommit; a deletion is a
-   *  "delete" action. NOTE: GitLab enforces a per-commit payload size limit
+   *  update comes from the same tree read that resolves modes; a deletion is
+   *  a "delete" action. NOTE: GitLab enforces a per-commit payload size limit
    *  (the whole change travels in one request), so very large deliveries can
    *  exceed it — GitHub's per-file blob streaming has no such ceiling. */
   async commitChanges(ref: RepoRef, spec: CommitChangesSpec, actor: Author): Promise<CommitResult> {
-    const p = this.project(ref);
-    const { probeRef, startSha } = await this.prepareBranch(p, spec.branch, actor.name, spec.baseSha);
-    const actions: Record<string, unknown>[] = [];
-    for (const c of spec.changes) {
-      if ("deleted" in c) {
-        actions.push({ action: "delete", file_path: c.path });
-        continue;
-      }
-      if ("blobSha" in c) {
-        throw new ForgeError(
-          "invalid",
-          "gitlab commits carry content inline; blob references are not supported", 400);
-      }
-      const exists = await this.fileExists(p, c.path, probeRef, actor.name);
-      actions.push({
-        action: exists ? "update" : "create",
-        file_path: c.path, content: c.content, encoding: "base64",
-      });
+    // Refused before any read: GitLab has no blob object to reference.
+    if (spec.changes.some((c) => "blobSha" in c)) {
+      throw new ForgeError(
+        "invalid",
+        "gitlab commits carry content inline; blob references are not supported", 400);
     }
-    return this.postCommit(p, spec.branch, spec.message, actions, actor, startSha);
+    const changes = spec.changes.map((c) => ("deleted" in c
+      ? c
+      : { path: c.path, fields: { content: (c as { content: string }).content, encoding: "base64" },
+        mode: c.mode }));
+    return this.commitActions(this.project(ref), spec.branch, spec.message, changes, actor, spec.baseSha);
   }
 
   async openPullRequest(ref: RepoRef, spec: PrSpec, actor: Author): Promise<PrResult> {
@@ -447,6 +539,27 @@ export class GitlabForge implements Forge {
     throw new ForgeError(
       "invalid",
       "gitlab does not support syncing a fork from upstream; re-fork to get a fresh base",
+      400);
+  }
+
+  /** Not implemented on GitLab (#156): refused before any call, so a
+   *  GitHub-style merge routed here fails loudly. GitLab's own merge
+   *  request "rebase" or "update" actions, or a fresh branch, are the way to
+   *  bring a GitLab MR up to date for now. */
+  async mergeBase(_ref: RepoRef, _spec: MergeBaseSpec, _actor: Author): Promise<MergeBaseResult> {
+    throw new ForgeError(
+      "invalid",
+      "gitlab does not support forge_merge_base yet; open a new merge request from a fresh branch",
+      400);
+  }
+
+  /** The dry run is refused the same way, so a client stops before any upload. */
+  async mergeBaseCheck(
+    _ref: RepoRef, _spec: MergeBaseCheckSpec, _actor: Author,
+  ): Promise<MergeBaseCheckResult> {
+    throw new ForgeError(
+      "invalid",
+      "gitlab does not support forge_merge_base yet; open a new merge request from a fresh branch",
       400);
   }
 

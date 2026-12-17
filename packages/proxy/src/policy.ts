@@ -7,7 +7,7 @@ export interface ForgeOp {
   service: string;
   kind:
     | "repo" | "commit" | "blob" | "pr" | "pr_update" | "comment"
-    | "issue" | "issue_update" | "provision" | "fork" | "sync" | "commit_base";
+    | "issue" | "issue_update" | "provision" | "fork" | "sync" | "commit_base" | "merge_base";
   owner: string;
   repo: string;
 }
@@ -46,7 +46,9 @@ export function forkNamespacePolicy(config: ForkPolicyConfig = {}): Policy {
     // moves a branch ref on the named repo from its upstream: aimed at the
     // source it would be a ref write to a repo the agent must never touch,
     // so it is pinned too — and fails closed on GitHub without a configured
-    // fork owner, as commits do.
+    // fork owner, as commits do. A merge_base (#156) writes a tree, a commit
+    // and a ref move on the named repo, so it is a commit in all but parent
+    // count and is pinned the same way.
     //
     // Deliberately NOT pinned: issue and issue_update (#144), like pr,
     // pr_update and comment. An issue belongs on the SOURCE repo's tracker —
@@ -61,7 +63,9 @@ export function forkNamespacePolicy(config: ForkPolicyConfig = {}): Policy {
     // base. It is pinned like the commit it precedes, so it answers only for
     // a target the commit itself could write to.
     if (op.kind !== "commit" && op.kind !== "blob" && op.kind !== "sync"
-      && op.kind !== "commit_base") return { allow: true };
+      && op.kind !== "commit_base" && op.kind !== "merge_base") {
+      return { allow: true };
+    }
     if (op.service === "gitlab") {
       const expected = gitlabServiceAccountUsername(agent.agentId);
       return op.owner === expected ? { allow: true } : deny(expected, op.owner);

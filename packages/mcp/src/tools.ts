@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import {
   isPinnedLink, matchesSenderDomain,
   type AgentStatusState, type AgentStatusView, type CommitBaseResult, type CommitChange,
-  type CommitResult, type EmailSummary, type RepoRef,
+  type CommitResult, type EmailSummary, type FileMode, type RepoRef,
 } from "@agent-identity/shared";
 import type { ClaimManager, IdentityStatus } from "./claim-manager.js";
 import { readInside, resolveInside } from "./sandbox.js";
@@ -28,8 +28,8 @@ export const defaultForgeEnv: ForgeEnv = {
   readInside: async (root, target) => readInside(root, target),
   resolvePath: resolveInside,
   git: async (args, cwd) => {
-    // 64MB cap: forge_deliver only reads `git diff --name-status`, whose
-    // output is a status + path per changed file, never file contents.
+    // 64MB cap: forge_deliver only reads `git diff --raw`, whose output is
+    // modes, object ids, a status and a path per changed file, never contents.
     const { stdout } = await execFileP("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 });
     return stdout;
   },
@@ -42,6 +42,59 @@ export interface ForgeCommitFile {
   content?: string;
   contentPath?: string;
   deleted?: boolean;
+  /** Omitted: the path's current mode on the branch, else 100644 (#157). */
+  mode?: FileMode;
+}
+
+const isFileMode = (v: unknown): v is FileMode => v === "100644" || v === "100755";
+
+/** The mode a git tree entry gives a path, as forge_deliver may send it, or
+ *  a refusal: the proxy writes regular files only (#157). */
+function deliverableMode(path: string, mode: string): FileMode | { error: string } {
+  if (isFileMode(mode)) return mode;
+  const what = mode === "120000" ? "a symlink" : mode === "160000" ? "a submodule" : `mode ${mode}`;
+  return { error: `${path} is ${what}; forge commits write regular files (100644/100755) only` };
+}
+
+/** The changes in a `git diff --raw --no-renames -z` listing, each with
+ *  the mode it should get, or a refusal for anything that is not a regular
+ *  file (#157). Parses only: nothing is read or uploaded. */
+function rawDiffPlan(
+  out: string,
+): ({ path: string; deleted: true } | { path: string; mode: FileMode })[] | { error: string } {
+  const fields = out.split("\0");
+  const plan: ({ path: string; deleted: true } | { path: string; mode: FileMode })[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const meta = fields[i]!.replace(/^\n+/, "");
+    const path = fields[i + 1]!;
+    if (!meta.startsWith(":") || !path) continue;
+    const [, newMode = "", , , status = ""] = meta.slice(1).split(" ");
+    if (status.startsWith("D")) {
+      plan.push({ path, deleted: true });
+      continue;
+    }
+    if (!/^[AMT]/.test(status)) return { error: `cannot deliver ${path}: unexpected git diff status ${status}` };
+    const mode = deliverableMode(path, newMode);
+    if (typeof mode !== "string") return mode;
+    plan.push({ path, mode });
+  }
+  return plan;
+}
+
+/** Version skew (#157): a proxy that predates modes ignores `mode` and
+ *  writes every file as 100644, and says nothing (no `modeChanges`). When
+ *  that may have dropped an executable bit, the result says so instead of
+ *  reading as plain success. */
+function withModeCheck<T extends CommitResult>(result: T, changes: { path: string; mode?: FileMode }[]) {
+  if (result.modeChanges !== undefined) return result;
+  const exec = changes.filter((c) => c.mode === "100755").map((c) => c.path);
+  if (exec.length === 0) return result;
+  const msg = `the forge proxy did not confirm file modes (it predates mode support): `
+    + `${exec.join(", ")} were likely written as 100644, not 100755. `
+    + `Check the commit's tree; the proxy needs a redeploy.`;
+  // Joined, never overwritten: a base-pinning warning (#137) may be there.
+  const prior = (result as { warning?: string }).warning;
+  return { ...result, warning: prior ? `${prior}; ${msg}` : msg };
 }
 
 export interface WaitArgs {
@@ -323,14 +376,22 @@ export function makeTools(
       try {
         const service = args.service ?? "github";
         const ref: RepoRef = { owner: args.owner, name: args.repo };
+        // Checked before any disk read or blob upload.
+        const badMode = args.files.find((f) => f.mode !== undefined && !isFileMode(f.mode));
+        if (badMode) {
+          return { error: `file "${badMode.path}": mode must be 100644 or 100755` };
+        }
+        const withMode = <C extends object>(c: C, f: ForgeCommitFile) =>
+          (f.mode !== undefined ? { ...c, mode: f.mode } : c);
         const { baseSha } = args;
         if (baseSha !== undefined && !isFullSha(baseSha)) {
           return { error: `baseSha must be a full 40-character lowercase hex commit SHA, got "${baseSha}"` };
         }
         const plan = baseSha ? await preflight(service, ref, args.branch, baseSha) : undefined;
         const pinned = baseSha ? { baseSha } : {};
-        const done = (r: CommitResult) =>
-          (baseSha && plan ? withWarnings(r, parentWarnings(r, baseSha, plan)) : r);
+        // Both checks report; their warnings are joined, never overwritten.
+        const done = (r: CommitResult) => withModeCheck(
+          baseSha && plan ? withWarnings(r, parentWarnings(r, baseSha, plan)) : r, args.files);
         // Small-path back-compat: an all-inline change still routes through the
         // original /commit path, byte-for-byte the old behavior.
         const allInline = args.files.every((f) =>
@@ -338,7 +399,7 @@ export function makeTools(
         if (allInline) {
           return done(await manager.client().forgeCommit(service, ref, {
             branch: args.branch, message: args.message,
-            files: args.files.map((f) => ({ path: f.path, content: f.content as string })),
+            files: args.files.map((f) => withMode({ path: f.path, content: f.content as string }, f)),
             ...pinned,
           }));
         }
@@ -350,9 +411,9 @@ export function makeTools(
             // Disk read — resolved AND read in one sandbox choke point
             // (sandboxed to the process working directory, no TOCTOU gap).
             const base64 = (await env.readInside(env.cwd(), f.contentPath)).toString("base64");
-            changes.push(await streamedAdd(service, ref, f.path, base64));
+            changes.push(withMode(await streamedAdd(service, ref, f.path, base64), f));
           } else if (typeof f.content === "string") {
-            changes.push(inlineAdd(service, f.path, f.content));
+            changes.push(withMode(inlineAdd(service, f.path, f.content), f));
           } else {
             return { error: `file "${f.path}" needs one of content, contentPath, or deleted:true` };
           }
@@ -394,37 +455,51 @@ export function makeTools(
         }
         // The tree the delivered commit should end up with (compared after).
         const localTree = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
-        // --no-renames so every path is a plain A/M/D/T we can read or delete;
-        // base..HEAD delivers the committed branch relative to base.
+        // --raw carries each path's old and new mode (#157), so a mode-only
+        // change is delivered too; -z leaves paths unquoted; --no-renames
+        // makes every path a plain A/M/D/T we can read or delete. base..HEAD
+        // delivers the committed branch relative to base.
         const out = await env.git(
-          ["diff", "--name-status", "--no-renames", `${baseSha}..HEAD`], realDir);
-        if (!out.trim()) return { error: `no changes to deliver between ${args.base} and HEAD` };
-        // Before any blob upload: a refused base writes nothing.
-        const plan = await preflight(service, ref, args.branch, baseSha);
-        const changes: CommitChange[] = [];
-        for (const line of out.split("\n")) {
-          if (!line.trim()) continue;
-          const tab = line.indexOf("\t");
-          if (tab === -1) continue;
-          const status = line.slice(0, tab);
-          const path = line.slice(tab + 1).trim();
-          if (!path) continue;
+          ["diff", "--raw", "--no-renames", "-z", `${baseSha}..HEAD`], realDir);
+        // Records are ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0".
+        // Every path is parsed and its mode checked BEFORE any read or blob
+        // upload, so a refused path leaves nothing behind.
+        const fields = out.split("\0");
+        const plan: ({ path: string; deleted: true } | { path: string; mode: FileMode })[] = [];
+        for (let i = 0; i + 1 < fields.length; i += 2) {
+          const meta = fields[i]!.replace(/^\n+/, "");
+          const path = fields[i + 1]!;
+          if (!meta.startsWith(":") || !path) continue;
+          const [, newMode = "", , , status = ""] = meta.slice(1).split(" ");
           if (status.startsWith("D")) {
-            changes.push({ path, deleted: true });
+            plan.push({ path, deleted: true });
+            continue;
+          }
+          if (!/^[AMT]/.test(status)) {
+            return { error: `cannot deliver ${path}: unexpected git diff status ${status}` };
+          }
+          const mode = deliverableMode(path, newMode);
+          if (typeof mode !== "string") return mode;
+          plan.push({ path, mode });
+        }
+        if (plan.length === 0) return { error: `no changes to deliver between ${args.base} and HEAD` };
+        // Before any blob upload: a refused base writes nothing.
+        const basePlan = await preflight(service, ref, args.branch, baseSha);
+        const changes: CommitChange[] = [];
+        for (const p of plan) {
+          if ("deleted" in p) {
+            changes.push(p);
             continue;
           }
           // A / M / T: read the working-tree bytes, resolved AND read in one
           // sandbox choke point (sandboxed to the repo dir, no TOCTOU gap).
-          const base64 = (await env.readInside(realDir, path)).toString("base64");
-          changes.push(await streamedAdd(service, ref, path, base64));
-        }
-        if (changes.length === 0) {
-          return { error: `no changes to deliver between ${args.base} and HEAD` };
+          const base64 = (await env.readInside(realDir, p.path)).toString("base64");
+          changes.push({ ...(await streamedAdd(service, ref, p.path, base64)), mode: p.mode });
         }
         const result = await manager.client().forgeCommitChanges(service, ref, {
           branch: args.branch, message: args.message, changes, baseSha,
         });
-        const warnings = parentWarnings(result, baseSha, plan);
+        const warnings = parentWarnings(result, baseSha, basePlan);
         // base..HEAD only carries paths that differ from the base. On an
         // existing branch, a path the branch holds but the local HEAD no
         // longer differs on (reverted to its base content, or removed again
@@ -445,7 +520,93 @@ export function makeTools(
             + `was built on ${result.parentSha}, not on base ${baseSha}: check that the branch holds `
             + "exactly your local HEAD's content before opening a PR");
         }
-        return withWarnings(result, warnings);
+        // Joined with the mode check's warning, never overwritten.
+        return withModeCheck(withWarnings(result, warnings),
+          plan.filter((p): p is { path: string; mode: FileMode } => "mode" in p));
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    },
+
+    // Bring a PR branch of the fork up to date with its base (#156): the
+    // caller merges locally (HEAD = the merge, `base` = the base head it
+    // merged), and the proxy writes ONE two-parent merge commit whose tree is
+    // the base's tree plus this diff, each file with its mode (#157). Local
+    // guards first: a clean tracked tree (bytes are read from the working
+    // tree), a base that resolves to a commit, HEAD containing it (else the
+    // diff would revert base work), regular files only, a non-empty diff.
+    // Then the proxy's read-only dry run, BEFORE any blob upload, so every
+    // refusal leaves nothing on the fork; the merge is pinned to the head the
+    // dry run planned on. The forge's tree is compared with the local one after.
+    async forgeMergeBase(args: {
+      service?: string; owner: string; repo: string; dir: string; base: string; branch: string;
+      baseBranch?: string; headSha?: string; message?: string; resolved?: string[];
+      allowPartialCheck?: boolean;
+    }) {
+      try {
+        const service = args.service ?? "github";
+        const ref: RepoRef = { owner: args.owner, name: args.repo };
+        const realDir = env.resolvePath(env.cwd(), args.dir);
+        const inside = (await env.git(["rev-parse", "--is-inside-work-tree"], realDir)).trim();
+        if (inside !== "true") return { error: `not a git repository: ${args.dir}` };
+        const dirty = (await env.git(["status", "--porcelain", "--untracked-files=no"], realDir)).trim();
+        if (dirty) {
+          return { error: "the worktree has uncommitted changes to tracked files; commit the merge first "
+            + "(the delivered bytes are read from the working tree)" };
+        }
+        // --end-of-options: a base starting with "-" is a rev, never an option.
+        let baseSha = "";
+        try {
+          baseSha = (await env.git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", `${args.base}^{commit}`], realDir)).trim();
+        } catch { /* reported below */ }
+        if (!/^[0-9a-f]{40}$/.test(baseSha)) {
+          return { error: `base "${args.base}" does not name a commit in ${args.dir}` };
+        }
+        try {
+          await env.git(["merge-base", "--is-ancestor", baseSha, "HEAD"], realDir);
+        } catch {
+          return { error: `HEAD does not contain ${args.base} (${baseSha}); merge it locally first, `
+            + "or the merge commit would revert the base's changes" };
+        }
+        const localTreeSha = (await env.git(["rev-parse", "HEAD^{tree}"], realDir)).trim();
+        const plan = rawDiffPlan(await env.git(
+          ["diff", "--raw", "--no-renames", "-z", `${baseSha}..HEAD`], realDir));
+        if (!Array.isArray(plan)) return plan;
+        if (plan.length === 0) {
+          return { error: `no changes between ${args.base} and HEAD: the branch would have no changes of its own` };
+        }
+        const common = {
+          branch: args.branch, baseSha,
+          ...(args.headSha !== undefined ? { headSha: args.headSha } : {}),
+          ...(args.baseBranch !== undefined ? { base: args.baseBranch } : {}),
+          ...(args.message !== undefined ? { message: args.message } : {}),
+          ...(args.resolved !== undefined ? { resolved: args.resolved } : {}),
+          ...(args.allowPartialCheck !== undefined ? { allowPartialCheck: args.allowPartialCheck } : {}),
+        };
+        const planned = await manager.client().forgeMergeBaseCheck(service, ref, {
+          ...common, paths: plan.map((p) => p.path),
+          deleted: plan.filter((p) => "deleted" in p).map((p) => p.path),
+        });
+        const changes: CommitChange[] = [];
+        for (const p of plan) {
+          if ("deleted" in p) {
+            changes.push(p);
+            continue;
+          }
+          const base64 = (await env.readInside(realDir, p.path)).toString("base64");
+          changes.push({ ...(await streamedAdd(service, ref, p.path, base64)), mode: p.mode });
+        }
+        // Pinned to the head the dry run checked: a push in between is refused.
+        const r = await manager.client().forgeMergeBase(service, ref, {
+          ...common, headSha: args.headSha ?? planned.parents[0]!, changes,
+        });
+        const treeMatchesLocal = r.treeSha === localTreeSha;
+        const mismatch = treeMatchesLocal ? undefined
+          : `the merge commit's tree ${r.treeSha} differs from the local merge tree ${localTreeSha}; `
+            + "compare them before asking for review";
+        const warning = [r.warning, mismatch].filter((w) => w !== undefined).join("; ");
+        return { ...r, localTreeSha, treeMatchesLocal, ...(warning ? { warning } : {}) };
       } catch (err) {
         return { error: (err as Error).message };
       }
