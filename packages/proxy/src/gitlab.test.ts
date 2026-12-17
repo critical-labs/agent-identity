@@ -265,8 +265,10 @@ describe("GitlabForge pinned base (#137)", () => {
       [`GET ${P}/repository/branches/feat-x`]: { json: { commit: { id: HEAD } } },
       [`GET ${P}/repository/commits/${BASE}`]: { json: { id: BASE } },
       [mergeBase]: { json: { id: BASE } },
-      // #157: modes and create-vs-update come from a tree listing.
-      [`GET ${P}/repository/tree?ref=feat-x&per_page=100&page=1`]: { json: [] },
+      // #157: modes and create-vs-update come from a tree listing, read at
+      // the head the base check saw, not at the branch name, which may have
+      // moved since.
+      [`GET ${P}/repository/tree?ref=${HEAD}&per_page=100&page=1`]: { json: [] },
       [`POST ${P}/repository/commits`]: {
         json: { id: "sha1", web_url: "u", parent_ids: [HEAD] },
       },
@@ -274,6 +276,7 @@ describe("GitlabForge pinned base (#137)", () => {
     const forge = new GitlabForge({ credentials, fetch: fn });
     const r = await forge.commitChanges(ref, spec, actor);
     expect(r.parentSha).toBe(HEAD);
+    expect(calls.some((c) => c.url.includes("repository/tree?ref=feat-x"))).toBe(false);
     const body = JSON.parse(calls.find((c) => c.url === `${P}/repository/commits`)!.init.body as string);
     expect(body.start_sha).toBeUndefined();
   });

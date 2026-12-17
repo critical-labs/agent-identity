@@ -307,7 +307,9 @@ export class GitlabForge implements Forge {
     if (baseSha) {
       const plan = await this.planBase(p, branch, baseSha, actor.name);
       if (plan.head === undefined) startSha = baseSha;
-      resolved = await this.actionsFor(p, plan.head === undefined ? baseSha : branch, changes, actor.name);
+      // Modes come from the head the base check saw, not from whatever the
+      // branch name points at by now.
+      resolved = await this.actionsFor(p, plan.head ?? baseSha, changes, actor.name);
     } else {
       const peek = await this.peekBranch(p, branch, actor.name);
       resolved = await this.actionsFor(p, peek.ref, changes, actor.name);

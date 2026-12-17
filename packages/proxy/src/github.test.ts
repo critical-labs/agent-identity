@@ -443,6 +443,41 @@ describe("GithubForge pinned base (#137)", () => {
     expect(calls.some((c) => c.url.endsWith("/git/trees"))).toBe(false);
   });
 
+  // A raced branch's modes are read again at the raced head, not kept from
+  // the base's tree: a 100755 there stays 100755, a symlink there is refused.
+  const racedAhead = (tree: unknown[]) => makeFetch({
+    [`GET ${B}/git/ref/heads/feat-x`]: [
+      { status: 404, json: { message: "Not Found" } },
+      { json: { object: { sha: HEAD } } },
+    ],
+    [`POST ${B}/git/refs`]: { status: 422, json: { message: "Reference already exists" } },
+    [`GET ${B}/compare/${BASE}...${HEAD}`]: { json: { status: "ahead", ahead_by: 1, behind_by: 0 } },
+    ...commitTail(BASE, "feat-x"),
+    [`GET ${B}/git/commits/${HEAD}`]: { json: { tree: { sha: "treeR" } } },
+    [`GET ${B}/git/trees/treeR`]: { json: { tree } },
+  });
+
+  it("re-reads modes at the raced head: a 100755 there is kept", async () => {
+    const { fn, calls } = racedAhead([{ path: "run.sh", mode: "100755", type: "blob", sha: "x" }]);
+    const r = await new GithubForge({ credentials, fetch: fn }).commitChanges(ref,
+      { branch: "feat-x", ...changes, changes: [{ path: "run.sh", blobSha: "b2" }] }, actor);
+    expect(r).toMatchObject({ parentSha: HEAD, modeChanges: [] });
+    expect(r.fastForwardedFrom).toBeUndefined();
+    const tree = JSON.parse(calls.find((c) => c.url.endsWith("/git/trees") && c.init.method === "POST")!
+      .init.body as string);
+    expect(tree).toEqual({ base_tree: "treeR", tree: [{ path: "run.sh", mode: "100755", type: "blob", sha: "b2" }] });
+    expect(parentsOf(calls)).toEqual([HEAD]);
+  });
+
+  it("re-reads modes at the raced head: a symlink there is refused before any tree or commit", async () => {
+    const { fn, calls } = racedAhead([{ path: "link", mode: "120000", type: "blob", sha: "l" }]);
+    await expect(new GithubForge({ credentials, fetch: fn }).commitChanges(ref,
+      { branch: "feat-x", ...changes, changes: [{ path: "link", blobSha: "b3" }] }, actor))
+      .rejects.toThrow(/link is a symlink/);
+    expect(calls.some((c) => c.url.endsWith("/git/trees") && c.init.method === "POST")).toBe(false);
+    expect(calls.some((c) => c.url.endsWith("/git/commits") && c.init.method === "POST")).toBe(false);
+  });
+
   // #137 with #157: modes resolve in the tree of the parent the base picks,
   // and every refusal still comes before any write, the branch included.
   it("resolves modes in the pinned parent's tree, keeping 100755 there", async () => {

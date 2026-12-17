@@ -188,8 +188,12 @@ export function makeTools(
     }
     return out;
   };
-  const withWarnings = <T extends object>(result: T, warnings: string[]): T & { warning?: string } =>
-    (warnings.length > 0 ? { ...result, warning: warnings.join("; ") } : result);
+  // Joins onto any warning the result already carries; never replaces it.
+  const withWarnings = <T extends object>(result: T, warnings: string[]): T & { warning?: string } => {
+    const prior = (result as { warning?: unknown }).warning;
+    const all = [...(typeof prior === "string" && prior ? [prior] : []), ...warnings];
+    return all.length > 0 ? { ...result, warning: all.join("; ") } : result;
+  };
 
   return {
     ensureIdentity(args: { require?: string[] } = {}) {

@@ -842,6 +842,15 @@ describe("forge_deliver (#118)", () => {
       expect(res.warning).toContain("0".repeat(40));
       expect(res.warning).toContain(BASE);
     });
+
+    it("joins a warning the proxy result already carries, never replacing it", async () => {
+      const H = "4ead000000000000000000000000000000000000";
+      const forgeCommitChanges = vi.fn(async () => ({ ...ok, fastForwardedFrom: H, warning: "proxy note" }));
+      const tools = makeTools(managerWith({ forgePutBlob: vi.fn(async () => ({ sha: "b" })), forgeCommitChanges }),
+        env({ git: gitWith("true\n", X_TS) }));
+      const res = await tools.forgeDeliver(args) as Record<string, string>;
+      expect(res.warning).toMatch(new RegExp(`^proxy note; .*fast-forwarded from ${H}`));
+    });
   });
 
   it("returns a clean error when dir escapes the sandbox", async () => {
