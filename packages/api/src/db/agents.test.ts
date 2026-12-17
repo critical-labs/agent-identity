@@ -193,3 +193,34 @@ describe("AgentsRepo capabilities", () => {
     expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
   });
 });
+
+// #175: the read after a lost registration race must see the winner.
+describe("AgentsRepo.register read after a cancelled transaction", () => {
+  it("reads the race winner with a strongly consistent read after a cancelled transaction (#175)", async () => {
+    // Eventually consistent reads stay stale: only a consistent read sees
+    // the record the concurrent registration just committed.
+    const winner = { agentId: "482913", address: "482913@mail.example.com", status: "active" };
+    ddb.on(GetCommand).resolves({});
+    ddb.on(GetCommand, { ConsistentRead: true }).resolves({ Item: winner });
+    ddb.on(TransactWriteCommand)
+      .rejects(Object.assign(new Error("x"), { name: "TransactionCanceledException" }));
+    const res = await repo.register("PUBKEY", "fp1");
+    expect(res).toEqual({
+      agentId: "482913", address: "482913@mail.example.com", capabilities: [], created: false,
+    });
+    expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(1);
+    const reads = ddb.commandCalls(GetCommand).map((c) => c.args[0].input);
+    expect(reads).toHaveLength(2);
+    // The first lookup is unchanged: the default, eventually consistent read.
+    expect(reads[0]).toEqual({ TableName: "tbl", Key: { PK: "AGENT#fp1", SK: "AGENT" } });
+    expect(reads[1]).toEqual({ TableName: "tbl", Key: { PK: "AGENT#fp1", SK: "AGENT" }, ConsistentRead: true });
+  });
+
+  it("keeps getByFingerprint's default read for its other callers (#175)", async () => {
+    ddb.on(GetCommand).resolves({});
+    await repo.getByFingerprint("fp1");
+    expect(ddb.commandCalls(GetCommand)[0].args[0].input).toEqual({
+      TableName: "tbl", Key: { PK: "AGENT#fp1", SK: "AGENT" },
+    });
+  });
+});
