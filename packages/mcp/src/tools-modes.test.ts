@@ -220,3 +220,20 @@ describe("forge_deliver against a real git repository (#157)", () => {
     expect(forgeCommitChanges).not.toHaveBeenCalled();
   });
 });
+
+describe("forge_commit: a mode on a deletion (#163)", () => {
+  it("is refused by the tool too, before anything is read or sent", async () => {
+    const forgeCommitChanges = vi.fn();
+    const forgePutBlob = vi.fn();
+    const e = env();
+    const tools = makeTools(managerWith({ forgeCommitChanges, forgePutBlob }), e);
+    const res = await tools.forgeCommit({
+      owner: "fork", repo: "r", branch: "b", message: "m",
+      files: [{ path: "a", contentPath: "a" }, { path: "old.sh", deleted: true, mode: "100755" }],
+    });
+    expect(res).toEqual({ error: expect.stringContaining("mode cannot be set on a deletion") });
+    expect(e.readInside).not.toHaveBeenCalled();
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeCommitChanges).not.toHaveBeenCalled();
+  });
+});

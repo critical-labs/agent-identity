@@ -162,6 +162,7 @@ server.registerTool(
         content: z.string().optional(),
         contentPath: z.string().optional(),
         deleted: z.boolean().optional(),
+        mode: z.enum(["100644", "100755"]).optional().describe("File mode for an added or modified file: \"100644\" or \"100755\". Omitted: the file keeps its current mode on the branch (100644 for a new path). Not allowed with deleted:true. Symlinks and submodules are not offered. The result lists modeChanges; a warning about file modes means the proxy predates mode support and may have written 100755 files as 100644."),
       })),
     },
   },

@@ -335,9 +335,12 @@ export function makeTools(
         const service = args.service ?? "github";
         const ref: RepoRef = { owner: args.owner, name: args.repo };
         // Checked before any disk read or blob upload.
-        const badMode = args.files.find((f) => f.mode !== undefined && !isFileMode(f.mode));
+        // A deletion has no mode (#163): refused, not silently dropped.
+        const badMode = args.files.find((f) => f.mode !== undefined && (!isFileMode(f.mode) || f.deleted === true));
         if (badMode) {
-          return { error: `file "${badMode.path}": mode must be 100644 or 100755` };
+          return { error: badMode.deleted === true
+            ? `file "${badMode.path}": mode cannot be set on a deletion (deleted: true)`
+            : `file "${badMode.path}": mode must be 100644 or 100755` };
         }
         const withMode = <C extends object>(c: C, f: ForgeCommitFile) =>
           (f.mode !== undefined ? { ...c, mode: f.mode } : c);

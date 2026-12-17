@@ -113,6 +113,10 @@ refuses a symlink (`120000`) or a submodule (`160000`) before any write.
   an executable script lands as `100755`. A change of mode alone, with the
   same content, is delivered too. A path that is a symlink or submodule in
   the local branch is refused before any file is read or uploaded.
+- **`forge_commit`** takes an optional `mode` per file item, exactly
+  `"100644"` or `"100755"`. The MCP schema refuses any other value, and the
+  tool refuses a `mode` on a `deleted: true` item; both happen before
+  anything is read or sent. Without `mode`, the proxy's rule below applies.
 - **The proxy** resolves each written file's mode as: the `mode` the request
   gives, else the path's current mode on the branch, else `100644` for a
   new path. So editing an executable file keeps it executable even when the
