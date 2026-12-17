@@ -7,3 +7,4 @@ export * from "./redact.js";
 export * from "./activity.js";
 export * from "./public-fleet.js";
 export * from "./table.js";
+export * from "./workflow-paths.js";

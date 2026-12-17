@@ -1,6 +1,6 @@
 import {
   canonicalString, sign, type ActivityEvent, type AgentIdentity, type AgentStatusState,
-  type AgentStatusView, type BlobResult, type CommentResult, type CommitChangesSpec,
+  type AgentStatusView, type BlobResult, type CommentResult, type CommitChangesSpec, type CommitPathsResult, type CommitPathsSpec,
   type CommitResult, type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
   type Keypair, type MergeBaseCheckResult, type MergeBaseCheckSpec, type MergeBaseResult,
@@ -170,6 +170,28 @@ export class AgentIdentityClient {
   forgeCommitChanges(service: string, ref: RepoRef, spec: CommitChangesSpec): Promise<CommitResult> {
     return this.request("POST", `/forge/${service}/commit-changes`,
       JSON.stringify({ owner: ref.owner, repo: ref.name, ...spec }));
+  }
+
+  /** Read-only preflight (#158): would a commit touching these paths be
+   *  allowed? Ask it BEFORE uploading any blob. Resolves undefined when the
+   *  proxy predates the route (its bare 404), so the caller can refuse
+   *  rather than upload into a proxy that would refuse later. A refusal is
+   *  thrown, like every other API error. */
+  async forgeCommitPaths(
+    service: string, ref: RepoRef, spec: CommitPathsSpec,
+  ): Promise<CommitPathsResult | undefined> {
+    try {
+      return await this.request<CommitPathsResult>("POST", `/forge/${service}/commit-paths`,
+        JSON.stringify({ owner: ref.owner, repo: ref.name, ...spec }));
+    } catch (err) {
+      const m = /^API 404: ([\s\S]*)$/.exec((err as Error).message);
+      if (m) {
+        let body: unknown;
+        try { body = JSON.parse(m[1]!); } catch { /* not the proxy's JSON */ }
+        if (!(body && typeof body === "object" && "error" in body)) return undefined;
+      }
+      throw err;
+    }
   }
 
   forgeOpenPr(service: string, ref: RepoRef, spec: PrSpec): Promise<PrResult> {

@@ -1,6 +1,8 @@
 // Pure helpers for forge_merge_base (#156), kept out of the adapters so the
 // loss check and the message rules are testable without a forge.
 
+import { workflowPathsOf } from "@agent-identity/shared";
+
 /** One file of a forge compare: path, status, and blob sha at the compare's
  *  head side (GitHub's compare `files` shape). */
 export interface CompareFile {
@@ -71,9 +73,11 @@ export function mergeMessage(message: string, resolved: readonly string[]): stri
   return `${message.replace(/\n+$/, "")}\n\n${resolved.map((p) => `Resolved-by-hand: ${p}`).join("\n")}`;
 }
 
-/** Paths under .github/workflows/: GitHub refuses a write that brings in a
- *  change to them unless the credential holds the workflow permission. */
+/** The workflow paths (#158's shared classifier, so case variants and
+ *  `.github` itself count) among a compare's files: GitHub refuses a write
+ *  that brings in a change to them unless the credential holds the
+ *  workflow permission. Used for the error message only. */
 export function workflowPaths(files: readonly CompareFile[]): string[] {
-  return files.flatMap((f) => [f.filename, f.previous_filename ?? ""])
-    .filter((p) => p.startsWith(".github/workflows/"));
+  return workflowPathsOf("github", files.flatMap((f) =>
+    f.previous_filename !== undefined ? [f.filename, f.previous_filename] : [f.filename]));
 }

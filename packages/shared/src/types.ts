@@ -100,6 +100,20 @@ export interface CommitChangesSpec {
   changes: CommitChange[];
 }
 
+/** Read-only preflight (#158): what the proxy would decide about a commit
+ *  touching these paths on `branch`, asked before any blob is uploaded. */
+export interface CommitPathsSpec {
+  branch: string;
+  paths: string[];
+}
+
+/** The preflight's answer when the commit would be allowed. A refusal is an
+ *  error response (403 `workflow_paths_refused`) naming the paths. */
+export interface CommitPathsResult {
+  /** The workflow paths among the request's (empty for an ordinary commit). */
+  workflowPaths: string[];
+}
+
 /** Payload for the blob-upload port (#118): one file's bytes, base64. */
 export interface BlobSpec {
   contentBase64: string;
