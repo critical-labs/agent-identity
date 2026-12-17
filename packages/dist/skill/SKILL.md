@@ -175,7 +175,9 @@ first. Force-push and branch deletion do not exist in this surface. Note:
 on GitHub all agents share one fork account, so use a distinct branch name;
 on GitLab each identity forks into its own namespace.
 File modes: `forge_deliver` keeps each file's mode from your branch
-(`100755` stays executable, and a mode-only change is delivered). The proxy
+(`100755` stays executable, and a mode-only change is delivered).
+`forge_commit` takes `mode: "100644"` or `"100755"` on an added or
+modified file item (not on a deletion). The proxy
 keeps an existing file's current mode when none is sent. Symlinks and
 submodules are refused. Check `modeChanges` in the result, and treat a
 `warning` about file modes as a failed delivery of those files.
