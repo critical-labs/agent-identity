@@ -5,7 +5,8 @@ import {
 } from "@agent-identity/client";
 import {
   generateKeypair, type ActivityEvent, type AgentIdentity, type AgentStatusState,
-  type BlobResult, type CommentResult, type CommitChangesSpec, type CommitResult,
+  type BlobResult, type CommentResult, type CommitChangesSpec, type CommitPathsResult,
+  type CommitPathsSpec, type CommitResult,
   type CommitSpec, type EmailFull, type EmailSummary, type ForgeProvisionResult,
   type ForkResult, type IssueResult, type IssueSpec, type IssueUpdateSpec,
   type Keypair, type OutboundMode, type OutboundResult,
@@ -32,6 +33,7 @@ export interface AgentClientLike {
   forgeCommit(service: string, ref: RepoRef, spec: CommitSpec): Promise<CommitResult>;
   forgePutBlob(service: string, ref: RepoRef, contentBase64: string): Promise<BlobResult>;
   forgeCommitChanges(service: string, ref: RepoRef, spec: CommitChangesSpec): Promise<CommitResult>;
+  forgeCommitPaths(service: string, ref: RepoRef, spec: CommitPathsSpec): Promise<CommitPathsResult | undefined>;
   forgeOpenPr(service: string, ref: RepoRef, spec: PrSpec): Promise<PrResult>;
   forgeUpdatePr(service: string, ref: RepoRef, number: number, spec: PrUpdateSpec): Promise<PrResult>;
   forgeOpenIssue(service: string, ref: RepoRef, spec: IssueSpec): Promise<IssueResult>;

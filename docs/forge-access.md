@@ -203,11 +203,59 @@ The MCP tool compares that tree with the local `HEAD^{tree}` and sets
 
 Two limits apply:
 
-- **Workflow files.** If the base side changed files under
-  `.github/workflows/`, GitHub refuses the write unless the commit
-  credential has the workflow permission. The error says so; the operator
-  grants it, because the proxy cannot work around it.
+- **Workflow files.** The paths the agent sends are its own changes, so a
+  workflow path among them is refused before anything is written, by the
+  dry run and by the merge, with the same 403 `workflow_paths_refused` as a
+  delivery (see [Workflow files](#workflow-files)). That includes re-sending
+  the pull request's own earlier workflow change. A workflow file the base
+  side changed, or one listed in `resolved` (which keeps the base's
+  version), is upstream content and is not gated by the proxy. GitHub still
+  refuses that write unless the commit credential has the workflow
+  permission. The error says so; the operator grants it, because the proxy
+  cannot work around it.
 - **GitLab** is not supported yet and is refused before any call.
+
+## Workflow files
+
+A commit that changes what the forge runs as CI is refused by default.
+Workflow files run with the repository's secrets, and the proxy's
+credential has no workflow permission.
+
+- **Which paths:** on GitHub, `.github/workflows`, everything under it, and
+  `.github` itself (a deletion, write or mode change there could drop or
+  replace the whole subtree, workflows included); on GitLab, the root
+  `.gitlab-ci.yml`. Paths are compared in lower case, so a case variant
+  counts too. An add, a modify, a deletion and a mode-only change all
+  count. Other files under `.github` (issue templates, `dependabot.yml`)
+  and look-alikes elsewhere (`docs/.github/workflows/...`,
+  `sub/.gitlab-ci.yml`) are ordinary files.
+- **Path spelling:** every commit path must be a plain relative path as git
+  writes it. A leading `/`, an empty segment (`a//b`, a trailing `/`), a `.`
+  or `..` segment, or a NUL is refused (400) before anything is written, so
+  no other spelling of a workflow path can slip past the check. (Ancestors
+  are covered by the path list above, not by the spelling rule.)
+- **Where:** the proxy checks the request's paths in `/commit`,
+  `/commit-changes`, and the paths a merge sends in `/merge-base` and its dry
+  run `/merge-base-check`, after the fork-namespace policy and before any read or
+  write. The refusal is a 403 `workflow_paths_refused` that names the paths,
+  says that an operator setting exists, and says the request wrote nothing.
+  The audit line records the identity, repo, branch and paths.
+- **Before the upload:** blobs are uploaded before the commit and carry no
+  path. So when a change includes a workflow path, `forge_deliver`,
+  `forge_commit` and `forge_merge_base` first ask the read-only preflight `POST
+  /forge/:service/commit-paths` (`{owner, repo, branch, paths}`, pinned to
+  the fork namespace like a commit). It answers what the commit would
+  decide, and asks the forge nothing. Against a proxy that predates it (a
+  bare 404), the client refuses before uploading anything. An ordinary
+  change never asks.
+- **GitLab:** `.gitlab-ci.yml` is refused; there is no opt-in for GitLab.
+- **Not covered:** files a workflow calls (a local composite action used as
+  `uses: ./some/dir`, a script it runs), GitLab `include:` files and a
+  custom CI config path set in the project settings. These can live
+  anywhere in the tree, and GitHub does not gate them either; the pull
+  request review is the check there. A workflow pushed to a fork branch runs
+  in the fork on `push`, so keep Actions disabled, or free of secrets, on
+  the shared fork account.
 
 ## Why GitLab beats GitHub for agents
 

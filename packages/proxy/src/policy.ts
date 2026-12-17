@@ -7,7 +7,9 @@ export interface ForgeOp {
   service: string;
   kind:
     | "repo" | "commit" | "blob" | "pr" | "pr_update" | "comment"
-    | "issue" | "issue_update" | "provision" | "fork" | "sync" | "merge_base";
+    | "issue" | "issue_update" | "provision" | "fork" | "sync" | "merge_base"
+    // #158: the read-only preflight of a commit's paths, pinned like a commit.
+    | "commit_check";
   owner: string;
   repo: string;
 }
@@ -58,7 +60,8 @@ export function forkNamespacePolicy(config: ForkPolicyConfig = {}): Policy {
     // by construction. Containment for issues is the forge credential's own
     // scope plus the adapters' author gate on updates (an identity can only
     // edit an issue its own account opened).
-    if (op.kind !== "commit" && op.kind !== "blob" && op.kind !== "sync" && op.kind !== "merge_base") {
+    if (op.kind !== "commit" && op.kind !== "blob" && op.kind !== "sync" && op.kind !== "merge_base"
+      && op.kind !== "commit_check") {
       return { allow: true };
     }
     if (op.service === "gitlab") {

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
-  isPinnedLink, matchesSenderDomain,
+  commitPathProblem, isPinnedLink, matchesSenderDomain, workflowPathsOf,
   type AgentStatusState, type AgentStatusView, type CommitChange, type CommitResult,
   type EmailSummary, type FileMode, type RepoRef,
 } from "@agent-identity/shared";
@@ -148,6 +148,34 @@ export function makeTools(
     service === "github"
       ? { path, content }
       : { path, content: Buffer.from(content, "utf8").toString("base64") };
+
+  // #158: a commit touching workflow paths is gated by the proxy. Blobs are
+  // uploaded before the commit and carry no path, so ask the proxy's
+  // read-only preflight FIRST, and only when a workflow path is present (an
+  // ordinary delivery pays no extra round trip). A proxy that predates the
+  // preflight is a refusal here: it would take the uploads and only fail at
+  // the commit. Returns an error result, or undefined to go ahead.
+  const checkWorkflowPaths = async (
+    service: string, ref: RepoRef, branch: string, paths: string[],
+  ): Promise<{ error: string } | undefined> => {
+    for (const p of paths) {
+      const problem = commitPathProblem(p);
+      if (problem) {
+        return { error: `commit path ${JSON.stringify(p)} ${problem}; use a plain relative path as git writes it` };
+      }
+    }
+    const workflowPaths = workflowPathsOf(service, paths);
+    if (workflowPaths.length === 0) return undefined;
+    const answer = await manager.client().forgeCommitPaths(service, ref, { branch, paths });
+    if (!answer) {
+      return {
+        error: `this forge proxy predates workflow gating (#158), so it cannot say before the upload `
+          + `whether it accepts workflow paths (${workflowPaths.join(", ")}). Nothing was written; `
+          + "the proxy must be updated (redeployed) before delivering workflow changes",
+      };
+    }
+    return undefined;
+  };
 
   return {
     ensureIdentity(args: { require?: string[] } = {}) {
@@ -339,6 +367,9 @@ export function makeTools(
         if (badMode) {
           return { error: `file "${badMode.path}": mode must be 100644 or 100755` };
         }
+        // Before any disk read or blob upload: path shape and the workflow gate.
+        const gated = await checkWorkflowPaths(service, ref, args.branch, args.files.map((f) => f.path));
+        if (gated) return gated;
         const withMode = <C extends object>(c: C, f: ForgeCommitFile) =>
           (f.mode !== undefined ? { ...c, mode: f.mode } : c);
         // Small-path back-compat: an all-inline change still routes through the
@@ -417,6 +448,9 @@ export function makeTools(
           if (typeof mode !== "string") return mode;
           plan.push({ path, mode });
         }
+        // Before any read or blob upload: the workflow gate.
+        const gated = await checkWorkflowPaths(service, ref, args.branch, plan.map((p) => p.path));
+        if (gated) return gated;
         const changes: CommitChange[] = [];
         for (const p of plan) {
           if ("deleted" in p) {
@@ -487,6 +521,11 @@ export function makeTools(
         if (plan.length === 0) {
           return { error: `no changes between ${args.base} and HEAD: the branch would have no changes of its own` };
         }
+        // The workflow gate (#158), before the dry run and any upload: the
+        // paths this merge sends are the caller's own changes. A proxy that
+        // predates the gate is refused here, as for a delivery.
+        const gated = await checkWorkflowPaths(service, ref, args.branch, plan.map((p) => p.path));
+        if (gated) return gated;
         const common = {
           branch: args.branch, baseSha,
           ...(args.headSha !== undefined ? { headSha: args.headSha } : {}),

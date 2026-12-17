@@ -167,7 +167,9 @@ check would be partial (pass `allowPartialCheck: true` only after checking
 the PR's file list). Never
 write `Resolved-by-hand:` lines in `message` yourself. Check
 `treeMatchesLocal` is true; if base changes touch `.github/workflows/`
-and the write is refused, tell the human.
+and the write is refused, tell the human. A merge that sends a workflow
+file itself is refused (403 `workflow_paths_refused`), as a delivery is;
+take the base's version with `resolved`, or tell the human.
 `service` defaults to `"github"` (`forge_provision` defaults to
 `"gitlab"`). A `missing_capability` error means this identity is not
 onboarded; a `not_provisioned` error on gitlab means call `forge_provision`

@@ -13,6 +13,7 @@ import {
 } from "./forge.js";
 import { evaluate, type ForgeOp, type Policy } from "./policy.js";
 import { withProxyFooters } from "./pr-footers.js";
+import { gateCommitPaths, type GateDecision } from "./workflow-gate.js";
 
 /** Attested-event sink (the shared data layer's ActivityRepo in production).
  *  The proxy is infrastructure: it observed the forge operation succeed, so
@@ -24,6 +25,13 @@ export interface ActivityLedger {
 /** What a route contributes to the attested event; agentId/ts/class are
  *  filled in centrally so no route can mislabel an event's class. */
 type Attestation = Pick<ActivityEvent, "type" | "summary" | "detail" | "ref">;
+
+/** The workflow gate (#158) a commit route runs after the policy allowed
+ *  the target and before the adapter is reached. */
+interface Gate {
+  branch: string;
+  decide: () => GateDecision | Promise<GateDecision>;
+}
 
 export interface ProxyDeps {
   agents: AgentsRepo;
@@ -98,6 +106,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     c: Context, g: Guarded, op: ForgeOp, call: () => Promise<T>,
     attest?: (result: T) => Attestation | Promise<Attestation>,
     okFields?: (result: T) => Record<string, unknown>,
+    gate?: Gate,
   ): Promise<Response> => {
     const base = {
       agentId: g.agent.agentId, service: op.service, op: op.kind,
@@ -107,6 +116,20 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     if (!decision.allow) {
       audit({ ...base, outcome: "denied", reason: decision.reason });
       return c.json({ error: "denied", reason: decision.reason }, 403);
+    }
+    if (gate) {
+      const g2 = await gate.decide();
+      if (!g2.allow) {
+        if (g2.status === 400) {
+          audit({ ...base, outcome: "rejected", reason: "invalid_path", branch: gate.branch });
+          return c.json({ error: g2.error, reason: g2.reason }, 400);
+        }
+        audit({
+          ...base, outcome: "denied", reason: "workflow_paths",
+          branch: gate.branch, workflowPaths: g2.paths,
+        });
+        return c.json({ error: g2.error, reason: g2.reason, paths: g2.paths }, 403);
+      }
     }
     const started = Date.now();
     try {
@@ -162,6 +185,8 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     return run(c, g, op, () => g.forge.getRepo({ owner, name: repo }, g.actor));
   });
 
+  // Upper bound on paths one preflight may name (a delivery's file count).
+  const MAX_CHECK_PATHS = 10_000;
   const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
   // owner/repo/branch are interpolated into upstream URL paths by adapters,
   // where fetch's WHATWG URL normalization turns ".." into an escape from the
@@ -209,6 +234,11 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     }
     const op: ForgeOp = { service: g.service, kind: "commit", owner: b.owner, repo: b.repo };
     const repo = `${b.owner}/${b.repo}`;
+    const gate: Gate = {
+      branch: b.branch,
+      decide: () => gateCommitPaths(g.service, b.owner as string, b.repo as string,
+        (b.files as ForgeFile[]).map((f) => f.path)),
+    };
     return run(c, g, op, () => g.forge.createCommit(
       { owner: b.owner as string, name: b.repo as string },
       {
@@ -224,7 +254,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
         ...(await visibilityStamp(g, [{ owner: b.owner as string, name: b.repo as string }])),
       },
       ref: r.url,
-    }));
+    }), undefined, gate);
   });
 
   // Streaming blob upload (#118), the first write of the size-agnostic commit
@@ -260,6 +290,11 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     }
     const op: ForgeOp = { service: g.service, kind: "commit", owner: b.owner, repo: b.repo };
     const repo = `${b.owner}/${b.repo}`;
+    const gate: Gate = {
+      branch: b.branch,
+      decide: () => gateCommitPaths(g.service, b.owner as string, b.repo as string,
+        (b.changes as CommitChange[]).map((ch) => ch.path)),
+    };
     return run(c, g, op, () => g.forge.commitChanges(
       { owner: b.owner as string, name: b.repo as string },
       {
@@ -275,7 +310,33 @@ export function createProxyApp(deps: ProxyDeps): Hono {
         ...(await visibilityStamp(g, [{ owner: b.owner as string, name: b.repo as string }])),
       },
       ref: r.url,
-    }));
+    }), undefined, gate);
+  });
+
+  // Read-only preflight (#158): what /commit and /commit-changes would decide
+  // about these paths, asked BEFORE the client uploads any blob (a blob
+  // carries no path, so the commit route alone would refuse too late to
+  // keep the fork free of uploaded objects). Pinned to the fork namespace
+  // like a commit, gated identically, and it asks the forge nothing.
+  app.post("/forge/:service/commit-paths", async (c) => {
+    const g = guard(c);
+    if (g instanceof Response) return g;
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch)
+      || !Array.isArray(b.paths) || b.paths.length === 0 || b.paths.length > MAX_CHECK_PATHS
+      || !b.paths.every((p) => typeof p === "string")) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const op: ForgeOp = { service: g.service, kind: "commit_check", owner: b.owner, repo: b.repo };
+    const paths = b.paths as string[];
+    let decision: GateDecision | undefined;
+    const gate: Gate = {
+      branch: b.branch,
+      decide: async () => (decision = await gateCommitPaths(g.service, b.owner as string, b.repo as string, paths)),
+    };
+    return run(c, g, op, async () => ({
+      workflowPaths: decision?.allow ? decision.workflowPaths : [],
+    }), undefined, () => ({ branch: b.branch }), gate);
   });
 
   app.post("/forge/:service/pr", async (c) => {
@@ -561,6 +622,16 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     };
   };
 
+  // The workflow gate (#158) on a merge (#156): the caller's own paths, the
+  // ones it sends, go through the same gate as a commit, with the same
+  // refusal. What the merge takes from the base side without the caller
+  // sending it (base-side changes, and `resolved` paths, which keep the
+  // base's version) is upstream content already: it is not gated here, and
+  // GitHub's own workflow-permission check stays the backstop for it.
+  const mergeGate = (service: string, ref: RepoRef, branch: string, paths: string[]): Gate => ({
+    branch, decide: () => gateCommitPaths(service, ref.owner, ref.name, paths),
+  });
+
   // The read-only dry run of a merge (#156): the changed paths only, no
   // content. A client runs it BEFORE uploading any blob, so a refusal writes
   // nothing at all. Pinned like the merge itself; no attestation, since
@@ -585,7 +656,10 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       ...f.spec, paths: b!.paths as string[],
       ...(b!.deleted !== undefined ? { deleted: b!.deleted as string[] } : {}),
     };
-    return run(c, g, op, () => g.forge.mergeBaseCheck(f.ref, spec, g.actor));
+    // The workflow gate (#158) on the paths the merge would send, exactly as
+    // the merge itself runs it, so the dry run refuses what the merge would.
+    return run(c, g, op, () => g.forge.mergeBaseCheck(f.ref, spec, g.actor), undefined, undefined,
+      mergeGate(g.service, f.ref, spec.branch, spec.paths));
   });
 
   app.post("/forge/:service/merge-base", async (c) => {
@@ -609,7 +683,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     }), (r) => ({
       branch: spec.branch, base: r.base, pullRequest: r.pullRequest,
       parents: r.parents.join(","), partialCheck: r.partialCheck,
-    }));
+    }), mergeGate(g.service, f.ref, spec.branch, spec.changes.map((ch) => ch.path)));
   });
 
   app.post("/forge/:service/provision", async (c) => {

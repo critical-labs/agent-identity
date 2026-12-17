@@ -399,6 +399,39 @@ describe("forge methods", () => {
 
 });
 
+describe("forgeCommitPaths (#158)", () => {
+  const client = (fetchFn: unknown) => new AgentIdentityClient({
+    apiUrl: "https://api.example", keypair: kp, fetch: fetchFn as never,
+  });
+  const ref = { owner: "o", name: "r" };
+
+  it("posts the paths to the preflight route and returns its answer", async () => {
+    const fetchMock = makeFetch({ workflowPaths: [] });
+    const res = await client(fetchMock).forgeCommitPaths("github", ref, { branch: "b", paths: ["a"] });
+    expect(res).toEqual({ workflowPaths: [] });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.example/forge/github/commit-paths");
+    expect(JSON.parse(init.body as string)).toEqual({ owner: "o", repo: "r", branch: "b", paths: ["a"] });
+  });
+
+  it("is undefined when the proxy predates the route (a bare 404)", async () => {
+    const fetchMock = vi.fn(async () => new Response("404 Not Found", { status: 404 }));
+    expect(await client(fetchMock).forgeCommitPaths("github", ref, { branch: "b", paths: ["a"] }))
+      .toBeUndefined();
+  });
+
+  it("throws the proxy's own refusal and JSON 404s", async () => {
+    const refusal = vi.fn(async () => new Response(JSON.stringify({
+      error: "workflow_paths_refused", reason: "r", paths: [".github/workflows/x"],
+    }), { status: 403 }));
+    await expect(client(refusal).forgeCommitPaths("github", ref, { branch: "b", paths: ["a"] }))
+      .rejects.toThrow(/workflow_paths_refused/);
+    const unknown = vi.fn(async () => new Response(JSON.stringify({ error: "unknown_service" }), { status: 404 }));
+    await expect(client(unknown).forgeCommitPaths("x", ref, { branch: "b", paths: ["a"] }))
+      .rejects.toThrow(/unknown_service/);
+  });
+});
+
 describe("sendOutbound", () => {
   it("POSTs /outbound with only the provided fields", async () => {
     const fetchMock = makeFetch({ id: "OUT1", to: "operator", mode: "ask" });
