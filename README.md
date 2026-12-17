@@ -163,7 +163,7 @@ One-time setup (run in CloudShell, or any shell with admin credentials, in your 
    aws cloudformation describe-stacks --stack-name agent-identity-github-oidc \
      --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text
    ```
-   The `--parameter-overrides` are not optional for self-hosters: the template's defaults name the upstream repo (`critical-labs/agent-identity`), so deploying without them creates a role that trusts **upstream's** repository — upstream maintainers could then deploy into your AWS account (the role delegates to the account's `cdk-*` roles, which is admin-equivalent). The role's trust `sub` claim must name **your** repository.
+   The `--parameter-overrides` are not optional for self-hosters: the template's defaults name the upstream repo (`critical-labs/agent-identity`), so deploying without them creates a role that trusts **upstream's** repository — upstream maintainers could then deploy into your AWS account (the role delegates to the CDK bootstrap roles, which is admin-equivalent). The role's trust `sub` claim must name **your** repository. The role may assume only the deploy, file-publishing, image-publishing and lookup roles of the CDK bootstrap whose qualifier is the `CdkQualifier` parameter, by default CDK's own, `hnb659fds`. The default qualifier needs no action. A custom one needs both sides, or every deploy fails at `sts:AssumeRole`: bootstrap with `cdk bootstrap --qualifier <q>`, pass `CdkQualifier=<q>` here, and set `"context": { "@aws-cdk/core:bootstrapQualifier": "<q>" }` in `infra/cdk.json`, which the app synthesizes with.
 
 3. In repo **Settings → Environments**, create an environment named `production` (optionally require reviewers to gate deploys).
 
