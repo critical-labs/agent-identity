@@ -57,7 +57,9 @@ identities into the machine-local pool),
 
 ### MCP tools
 
-Call `ensure_identity` at the start of every session — it claims an identity from the local pool (creating one if the pool is empty), registers with the server (idempotent), and returns your `agentId` and `address`. The other tools are `list_emails` (returns summaries with id, from, subject, receivedAt), `get_email` (returns full text body and extracted links for a given id), `wait_for_email` (polls until a matching message arrives; when the timeout elapses it returns `{timedOut: true}` as a clean result, not an error), and `identity_status` (shows what this session holds and what is free in the pool). Following links in retrieved emails is the agent's own job — the server does not fetch URLs.
+Call `ensure_identity` at the start of every session — it claims an identity from the local pool (creating one if the pool is empty), registers with the server (idempotent), and returns your `agentId` and `address`. The other tools are `list_emails` (returns summaries with id, from, subject, receivedAt), `get_email` (returns full text body and extracted links for a given id), `wait_for_email` (polls until a matching message arrives; when the timeout elapses it returns `{timedOut: true}` as a clean result, not an error), and `identity_status` (shows what this session holds and what is free in the pool).
+
+`contact_operator` emails a registered operator contact as this identity (subject tagged `[agent <id> · <sessionName>]`); it is non-blocking — keep working and pick the reply up later via `wait_for_email` with `replyTo: <the returned id>` or `list_emails` (replies carry `replyToOutboundId`). Recipients are operator-registered contact slugs only, never raw addresses. Set `AGENT_IDENTITY_CONTACT=<slug>` in the MCP server env to pin a session to a different registered contact; see [docs/ops-mailboxes.md](docs/ops-mailboxes.md) for registering contacts and the one-time outbound deliverability setup. Following links in retrieved emails is the agent's own job — the server does not fetch URLs.
 
 ### Session identity claiming
 
@@ -245,9 +247,9 @@ wrapper depends on it) (or with
 `npm stage approve <stage-id> --otp <code>` — the `npm stage` command
 needs npm ≥ 11.15 / Node ≥ 22.14; older npm reports "Unknown command").
 The `NPM_TOKEN` repository
-secret is a granular **stage-only** token (rotate before it expires; the
-current one expires 2026-12-21), so a leaked token can never push a version
-live without a 2FA'd human approval.
+secret is a granular **stage-only** token limited to these two packages
+(rotate before it expires; the current one expires 2027-03-04), so a leaked
+token can never push a version live without a 2FA'd human approval.
 
 **First publish of a new package (one-time bootstrap).** Staged publishing
 only works for packages that already exist on the registry, and a

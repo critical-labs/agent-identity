@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isValidMailboxSlug, matchesMailboxAllowlist } from "./mailbox.js";
+import { isValidContactSlug, isValidMailboxSlug, matchesMailboxAllowlist } from "./mailbox.js";
 
 const cp = (...codes: number[]) => String.fromCodePoint(...codes);
 
@@ -77,5 +77,22 @@ describe("matchesMailboxAllowlist", () => {
     expect(matchesMailboxAllowlist("alerts@status.example", [])).toBe(false);
     expect(matchesMailboxAllowlist("alerts@status.example", ["", "  "])).toBe(false);
     expect(matchesMailboxAllowlist("alerts@status.example", ["notanaddress"])).toBe(false);
+  });
+});
+
+describe("isValidContactSlug", () => {
+  it("accepts simple lowercase slugs", () => {
+    expect(isValidContactSlug("operator")).toBe(true);
+    expect(isValidContactSlug("mc-phone")).toBe(true);
+    expect(isValidContactSlug("a")).toBe(true); // single letter is fine for contacts
+  });
+  it("rejects uppercase, spaces, @, leading digit/dash, and overlong", () => {
+    expect(isValidContactSlug("Operator")).toBe(false);
+    expect(isValidContactSlug("a b")).toBe(false);
+    expect(isValidContactSlug("a@b")).toBe(false);
+    expect(isValidContactSlug("1op")).toBe(false);
+    expect(isValidContactSlug("-op")).toBe(false);
+    expect(isValidContactSlug("a".repeat(33))).toBe(false);
+    expect(isValidContactSlug("")).toBe(false);
   });
 });

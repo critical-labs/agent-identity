@@ -18,6 +18,9 @@ export interface NewEmail {
   bodyS3Key?: string;
   auth?: EmailAuthVerdicts;
   unsolicited?: boolean;
+  // Operator contact channel: this inbound mail is an authenticated reply to
+  // an outbound message this same agent sent (set by ingest, never by agents).
+  replyToOutboundId?: string;
 }
 
 export class InvalidCursorError extends Error {}
@@ -55,10 +58,22 @@ export class EmailsRepo {
       includeUnsolicited?: boolean; includeUnauthenticated?: boolean;
     },
   ): Promise<{ emails: EmailSummary[]; cursor?: string }> {
-    const cond = opts.since ? "PK = :pk AND SK >= :sk" : "PK = :pk AND begins_with(SK, :pfx)";
+    // The since branch must stay INSIDE the EMAIL# prefix: the partition also
+    // holds OUTBOUND# items (operator contact channel), and 'OUTBOUND#' sorts
+    // above every 'EMAIL#…' key — an unbounded `SK >= EMAIL#<t>` would return
+    // them as garbled summaries to every wait_for_email poll. 'EMAIL$' ('$'
+    // sorts right after '#') is the tight upper bound begins_with cannot
+    // provide alongside >=.
+    const cond = opts.since
+      ? "PK = :pk AND SK BETWEEN :sk AND :end"
+      : "PK = :pk AND begins_with(SK, :pfx)";
     const values: Record<string, string> = { ":pk": `MAILBOX#${agentId}` };
-    if (opts.since) values[":sk"] = `EMAIL#${encodeTime(Date.parse(opts.since))}`;
-    else values[":pfx"] = "EMAIL#";
+    if (opts.since) {
+      values[":sk"] = `EMAIL#${encodeTime(Date.parse(opts.since))}`;
+      values[":end"] = "EMAIL$";
+    } else {
+      values[":pfx"] = "EMAIL#";
+    }
     // Default-deny reads: unsolicited mail (ingest writes only true or omits
     // the attribute) and auth-failed mail are excluded unless opted into. A
     // missing auth attribute (pre-verdict records) makes each `=` evaluate
@@ -91,6 +106,7 @@ export class EmailsRepo {
         // Pre-verdict records have no auth attribute; undefined drops from JSON
         auth: i.auth as EmailAuthVerdicts | undefined,
         unsolicited: i.unsolicited as boolean | undefined,
+        replyToOutboundId: i.replyToOutboundId as string | undefined,
       })),
       cursor: res.LastEvaluatedKey
         ? Buffer.from(JSON.stringify(res.LastEvaluatedKey)).toString("base64url")
@@ -115,6 +131,7 @@ export class EmailsRepo {
       auth: Item.auth as EmailAuthVerdicts | undefined,
       // Direct fetch by id is deliberate, so the flag is carried, not filtered.
       unsolicited: Item.unsolicited as boolean | undefined,
+      replyToOutboundId: Item.replyToOutboundId as string | undefined,
     };
   }
 }

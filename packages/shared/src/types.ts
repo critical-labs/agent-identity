@@ -24,6 +24,23 @@ export interface EmailSummary {
   // Sender domain was not on the ingest allowlist. Records stored before the
   // allowlist (field absent) are grandfathered as solicited.
   unsolicited?: boolean;
+  // Set by ingest when this email's In-Reply-To/References resolve to an
+  // outbound message THIS agent sent (operator contact channel). Absent on
+  // all other mail.
+  replyToOutboundId?: string;
+}
+
+// --- operator contact channel (outbound) ---
+export const OUTBOUND_SUBJECT_MAX = 150;
+export const OUTBOUND_BODY_MAX = 20_000;
+export const OUTBOUND_SESSION_NAME_MAX = 60;
+
+export type OutboundMode = "notify" | "ask";
+
+export interface OutboundResult {
+  id: string;        // outbound ULID
+  to: string;        // contact slug — never an address
+  mode: OutboundMode;
 }
 
 export interface EmailFull extends EmailSummary {
@@ -46,9 +63,15 @@ export interface RepoRef {
   name: string;
 }
 
+/** A regular file's git mode: the only modes forge commits write (#157).
+ *  Symlinks (120000) and submodules (160000) are refused, never written. */
+export type FileMode = "100644" | "100755";
+
 export interface ForgeFile {
   path: string;
   content: string;
+  /** Omitted: the path's current mode on the branch, else 100644 (#157). */
+  mode?: FileMode;
 }
 
 export interface CommitSpec {
@@ -67,8 +90,8 @@ export interface CommitSpec {
  *  GitLab always receives `content` base64-encoded (its commits API carries
  *  content inline) and never `blobSha`. */
 export type CommitChange =
-  | { path: string; blobSha: string }
-  | { path: string; content: string }
+  | { path: string; blobSha: string; mode?: FileMode }
+  | { path: string; content: string; mode?: FileMode }
   | { path: string; deleted: true };
 
 export interface CommitChangesSpec {
@@ -105,9 +128,20 @@ export interface RepoInfo {
   headSha: string;
 }
 
+/** One path whose mode the commit changed (#157); `from` is null for a new path. */
+export interface ModeChange {
+  path: string;
+  from: FileMode | null;
+  to: FileMode;
+}
+
 export interface CommitResult {
   sha: string;
   url: string;
+  /** Every path whose mode changed, new 100755 paths included. A proxy that
+   *  understands modes always sets it (possibly empty); its absence means the
+   *  proxy predates #157 and wrote every file as 100644. */
+  modeChanges?: ModeChange[];
 }
 
 /** An edit to a PR/MR the acting account opened. At least one field is
@@ -188,4 +222,67 @@ export interface SyncResult {
   mergeType: "fast-forward" | "merge" | "none";
   baseBranch: string;
   message: string;
+}
+
+/** Bring a pull request branch on the agent's FORK up to date with its base
+ *  by a real two-parent merge commit (forge_merge_base, #156). The proxy
+ *  derives both parents itself: the first is the branch's current head on
+ *  the fork, the second the current head of the base branch of the open PR
+ *  from this branch on the fork's parent repo. The caller only pins what it
+ *  merged against, and is refused when either moved. `changes` are the
+ *  caller's resolved files relative to `baseSha` (the same change items
+ *  commitChanges takes); the tree is the base head's tree plus them. */
+export interface MergeBaseSpec {
+  branch: string;
+  /** The base head the caller merged against; must equal the current head. */
+  baseSha: string;
+  changes: CommitChange[];
+  /** The branch head the caller merged against; refused when it moved. */
+  headSha?: string;
+  /** The PR's base branch name, only needed when several open PRs leave
+   *  this branch. */
+  base?: string;
+  /** Must not carry `Resolved-by-hand:` lines itself; use `resolved`. */
+  message?: string;
+  /** Paths resolved by hand; recorded as `Resolved-by-hand:` trailers. A PR
+   *  change the merge does not carry must be listed here or it is refused. */
+  resolved?: string[];
+  /** Write even when GitHub's 300-file compare cap cut the dropped-change
+   *  check short. Without it such a merge is refused. */
+  allowPartialCheck?: boolean;
+}
+
+/** The read-only dry run of a merge (#156): the same spec with the changed
+ *  paths only, no content. Run before any blob upload, so a refusal leaves
+ *  nothing behind on the fork. */
+export type MergeBaseCheckSpec = Omit<MergeBaseSpec, "changes"> & {
+  paths: string[];
+  /** Those of `paths` that the merge deletes: they need no mode check. */
+  deleted?: string[];
+};
+
+export interface MergeBaseCheckResult {
+  /** [branch head, base head]: the parents the merge would get. */
+  parents: string[];
+  /** "<owner>/<repo>:<branch>" of the base. */
+  base: string;
+  pullRequest: number;
+  /** True when a compare hit GitHub's 300-file cap (only with allowPartialCheck). */
+  partialCheck: boolean;
+}
+
+export interface MergeBaseResult {
+  sha: string;
+  url: string;
+  /** [branch head, base head], in that order, as the forge recorded them. */
+  parents: string[];
+  treeSha: string;
+  /** The base the branch was brought up to date with: "<owner>/<repo>:<branch>". */
+  base: string;
+  /** The open pull request whose base was merged. */
+  pullRequest: number;
+  /** True when the dropped-change check was cut short by the compare cap
+   *  and the caller allowed it; false when every changed file was checked. */
+  partialCheck: boolean;
+  warning?: string;
 }

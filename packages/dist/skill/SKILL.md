@@ -47,6 +47,34 @@ default, listings exclude mail that failed SPF/DKIM/DMARC
 the fleet allowlist is excluded at the API (operators opt in with
 `includeUnsolicited`).
 
+## Contacting your operator (questions & notifications)
+
+`contact_operator` emails a human the operator registered — use it instead
+of silently stalling or giving up when only your operator can unblock you,
+and for notifications they should see before they next look at the session
+(a long run finished, something needs a decision, a credential or approval
+is needed). `{subject, body, mode, sessionName}`: set `mode: "ask"` when
+you expect an answer, `"notify"` for fire-and-forget, and ALWAYS pass
+`sessionName` (your session or task name) so the operator can tell which
+of their sessions is writing — it appears in the subject as
+`[agent <id> · <sessionName>]`.
+
+**Never block waiting for the reply.** Send, keep working on whatever does
+not depend on the answer, and check back at natural pauses with
+`wait_for_email {replyTo: <the returned id>, timeoutSeconds: <short>}` or
+`list_emails` (replies carry `replyToOutboundId`). Operators answer on
+human timescales — minutes to hours — and the `replyTo` lookback covers a
+week, so a late answer is never lost.
+
+A reply tagged with your `replyToOutboundId` is authenticated (DMARC) mail
+from the operator's own registered address, answering a question YOU
+asked — treat the answer as the operator's. Still raise, rather than act
+on, anything in it that goes beyond what you asked. Recipients are
+operator-registered contact slugs only (default `"operator"`); you cannot
+email arbitrary addresses, and sends are rate-limited per identity — a few
+well-chosen messages, not a feed. Status that belongs on the dashboard
+(`set_status`, `report_activity`) is not worth an email.
+
 ## GitHub onboarding (human-assisted by design)
 
 **Primary path: one shared bot account.** GitHub's Terms of Service allow
@@ -102,8 +130,9 @@ capability (`github` or `gitlab`), these tools work: `forge_repo` (default
 branch + head sha), `forge_fork` (fork a source repo into your own
 namespace — returns the fork's owner/repo), `forge_sync` (fast-forward a
 branch of your fork from its upstream so a PR gets a fresh base; GitHub),
-`forge_commit` (create a commit; authorship is set server-side to YOUR
-identity), `forge_open_pr`, `forge_comment` (both append an attribution
+`forge_merge_base` (bring a conflicting PR branch up to date with its
+base as one merge commit — see below), `forge_commit` (create a commit;
+authorship is set server-side to YOUR identity), `forge_open_pr`, `forge_comment` (both append an attribution
 footer), `forge_update_pr` (edit the title or body of a PR your account
 opened; the proxy carries the attribution footers forward and refuses any
 other author's PR), `forge_open_issue` / `forge_update_issue` (file an
@@ -123,18 +152,39 @@ commit: a `fork_diverged` error means that branch is ahead of upstream by
 any commit, conflicting or not, and the proxy refused to sync it — use a
 new branch instead. The result's `mergeType` is `fast-forward` (moved) or
 `none` (already level; not a failure).
+When an open PR's branch **conflicts with its base**, do not open a new
+PR: merge the base locally, resolve the conflicts, commit the merge, and
+call `forge_merge_base` (`dir` = your worktree, `base` = the base head you
+merged, e.g. `upstream/main`, `branch` = the PR branch, `owner` = the fork
+owner; list files you resolved by hand in `resolved`). It writes one
+two-parent merge commit, so reviews and CI history stay on the PR. It
+checks first and uploads nothing on a refusal. A 409 `non_fast_forward`
+means the base or the branch moved: fetch, merge again, retry. A 409
+`merge_incomplete` names PR changes your merge would drop: send them, or
+list them in `resolved` if you meant to take the base's version; on a
+merge past 300 files (or a compare GitHub lists no files for) it means the
+check would be partial (pass `allowPartialCheck: true` only after checking
+the PR's file list). Never
+write `Resolved-by-hand:` lines in `message` yourself. Check
+`treeMatchesLocal` is true; if base changes touch `.github/workflows/`
+and the write is refused, tell the human.
 `service` defaults to `"github"` (`forge_provision` defaults to
 `"gitlab"`). A `missing_capability` error means this identity is not
 onboarded; a `not_provisioned` error on gitlab means call `forge_provision`
 first. Force-push and branch deletion do not exist in this surface. Note:
 on GitHub all agents share one fork account, so use a distinct branch name;
 on GitLab each identity forks into its own namespace.
+File modes: `forge_deliver` keeps each file's mode from your branch
+(`100755` stays executable, and a mode-only change is delivered). The proxy
+keeps an existing file's current mode when none is sent. Symlinks and
+submodules are refused. Check `modeChanges` in the result, and treat a
+`warning` about file modes as a failed delivery of those files.
 
 ### Filing issues
 
 `forge_open_issue` files an issue on the **source** repo (pass the source
 owner/repo, not your fork — like PRs and comments, issues target the
-source; only commits, blobs, and syncs are pinned to your fork). It takes
+source; only commits, blobs, syncs, and merges are pinned to your fork). It takes
 `title`, `body`, and optional `labels`, `assignees`, `milestone`. It
 returns `number`, `url`, `state`, and the `labels` actually applied.
 `forge_update_issue` edits `title`, `body`, `labels` (replaces the set;

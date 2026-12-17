@@ -2,10 +2,11 @@ import type { AgentRecord, NoncesRepo } from "@agent-identity/api";
 import {
   canonicalString, generateKeypair, parseRepoAllowlist, publicView, sign,
   type ActivityEvent, type BlobSpec, type CommitChangesSpec, type CommitSpec,
-  type IssueSpec, type IssueUpdateSpec, type PrSpec, type PrUpdateSpec, type RepoRef, type RepoVisibility, type SyncResult,
+  type IssueSpec, type IssueUpdateSpec, type MergeBaseCheckSpec, type MergeBaseSpec, type PrSpec, type PrUpdateSpec, type RepoRef,
+  type RepoVisibility, type SyncResult,
 } from "@agent-identity/shared";
 import { describe, expect, it, vi } from "vitest";
-import { createProxyApp, type ProxyDeps } from "./app.js";
+import { createProxyApp, MERGE_CHECK_MAX_PATHS, type ProxyDeps } from "./app.js";
 import type { Author, Forge } from "./forge.js";
 import { ForgeError } from "./forge.js";
 import { GithubForge } from "./github.js";
@@ -95,6 +96,23 @@ export class FakeForge implements Forge {
     return this.syncResult ?? {
       mergeType: "fast-forward" as const, baseBranch: "critical-labs:main",
       message: "Successfully fetched and fast-forwarded from upstream critical-labs:main",
+    };
+  }
+  async mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author) {
+    this.calls.push(["mergeBase", ref, spec, actor]);
+    if (this.failWith) throw this.failWith;
+    return {
+      sha: "m1", url: "https://github.com/fork-acct/agent-identity/commit/m1",
+      parents: ["a".repeat(40), spec.baseSha], treeSha: "t1",
+      base: "critical-labs/agent-identity:main", pullRequest: 7, partialCheck: false,
+    };
+  }
+  async mergeBaseCheck(ref: RepoRef, spec: MergeBaseCheckSpec, actor: Author) {
+    this.calls.push(["mergeBaseCheck", ref, spec, actor]);
+    if (this.failWith) throw this.failWith;
+    return {
+      parents: ["a".repeat(40), spec.baseSha], base: "critical-labs/agent-identity:main",
+      pullRequest: 7, partialCheck: false,
     };
   }
   // Visibility knob: a single value, or per-ref for fork tests.
@@ -804,6 +822,183 @@ describe("POST /forge/:service/sync", () => {
   });
 });
 
+describe("POST /forge/:service/merge-base (#156)", () => {
+  const path = "/forge/github/merge-base";
+  const BASE = "b".repeat(40);
+  const ok = {
+    owner: "fork-acct", repo: "agent-identity", branch: "feat", baseSha: BASE,
+    changes: [{ path: "a.ts", blobSha: "blob1" }],
+  };
+
+  it("hands the adapter the spec and writes an attested forge_merge_base event", async () => {
+    const ledger = new FakeLedger();
+    const { deps, forge, audit } = makeDeps({ activity: ledger });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({
+      ...ok, headSha: "a".repeat(40), resolved: ["a.ts"], message: "merge", allowPartialCheck: true,
+    });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(expect.objectContaining({ sha: "m1", parents: ["a".repeat(40), BASE] }));
+    expect(forge.calls.find((c) => c[0] === "mergeBase")).toEqual(["mergeBase",
+      { owner: "fork-acct", name: "agent-identity" },
+      {
+        branch: "feat", baseSha: BASE, changes: ok.changes, headSha: "a".repeat(40),
+        message: "merge", resolved: ["a.ts"], allowPartialCheck: true,
+      },
+      { name: "482913", email: "482913@agents.example" }]);
+    expect(ledger.events[0]).toEqual(expect.objectContaining({
+      class: "attested", type: "forge_merge_base",
+      summary: "merged the base into fork-acct/agent-identity@feat",
+      detail: {
+        service: "github", repo: "fork-acct/agent-identity", branch: "feat", sha: "m1",
+        base: "critical-labs/agent-identity:main", pullRequest: 7, partialCheck: false, visibility: "public",
+      },
+      ref: "https://github.com/fork-acct/agent-identity/commit/m1",
+    }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      op: "merge_base", owner: "fork-acct", outcome: "ok", branch: "feat",
+      base: "critical-labs/agent-identity:main", pullRequest: 7,
+    }));
+  });
+
+  it("projects the event publicly like a commit: fork repo, branch and sha only", async () => {
+    const ledger = new FakeLedger();
+    const { deps } = makeDeps({ activity: ledger });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify(ok);
+    await app.request(path, { ...signed("POST", path, body), body });
+    const view = publicView(ledger.events, [], parseRepoAllowlist("fork-acct/*"));
+    expect(view.events).toHaveLength(1);
+    expect(view.events[0]!.detail).toEqual({
+      service: "github", repo: "fork-acct/agent-identity", branch: "feat", sha: "m1",
+    });
+  });
+
+  it("a fork-namespace denial touches NOTHING", async () => {
+    const { deps, forge, audit } = makeDeps({
+      policy: forkNamespacePolicy({ githubForkOwner: "fork-acct" }),
+    });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({ ...ok, owner: "critical-labs" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(403);
+    expect(forge.calls).toHaveLength(0);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ op: "merge_base", outcome: "denied" }));
+  });
+
+  it("400s a malformed body, writing nothing", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const { baseSha: _omit, ...noBase } = ok;
+    for (const bad of [
+      noBase,
+      { ...ok, baseSha: "main" },
+      { ...ok, baseSha: "B".repeat(40) },
+      { ...ok, headSha: "abc" },
+      { ...ok, changes: [] },
+      { ...ok, branch: "../main" },
+      { ...ok, repo: "x/../../critical-labs/agent-identity" },
+      { ...ok, base: "a..b" },
+      { ...ok, message: "" },
+      { ...ok, resolved: ["ok", "evil\nSigned-off-by: someone"] },
+      { ...ok, resolved: "a.ts" },
+      { ...ok, allowPartialCheck: "yes" },
+    ]) {
+      const bb = JSON.stringify(bad);
+      const res = await app.request(path, { ...signed("POST", path, bb), body: bb });
+      expect(res.status, bb).toBe(400);
+    }
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("passes a moved base through as a 409 the agent can act on", async () => {
+    const { deps, forge } = makeDeps();
+    forge.failWith = new ForgeError("non_fast_forward", "the base moved: fetch, merge again, and retry", 409);
+    const app = createProxyApp(deps);
+    const body = JSON.stringify(ok);
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "non_fast_forward", detail: expect.stringContaining("retry") });
+  });
+
+  it("answers a merge that would drop PR changes with 409 merge_incomplete", async () => {
+    const { deps, forge } = makeDeps();
+    forge.failWith = new ForgeError("merge_incomplete", "would drop lost.ts; list it in resolved");
+    const app = createProxyApp(deps);
+    const body = JSON.stringify(ok);
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "merge_incomplete", detail: expect.stringContaining("lost.ts") });
+  });
+});
+
+describe("POST /forge/:service/merge-base-check (#156 dry run)", () => {
+  const path = "/forge/github/merge-base-check";
+  const BASE = "b".repeat(40);
+  const ok = { owner: "fork-acct", repo: "agent-identity", branch: "feat", baseSha: BASE, paths: ["a.ts"] };
+
+  it("hands the adapter the paths-only spec and attests NOTHING (nothing is written)", async () => {
+    const ledger = new FakeLedger();
+    const { deps, forge, audit } = makeDeps({ activity: ledger });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({
+      ...ok, resolved: ["b.ts"], message: "m", allowPartialCheck: false, deleted: ["a.ts"],
+    });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      parents: ["a".repeat(40), BASE], base: "critical-labs/agent-identity:main", pullRequest: 7, partialCheck: false,
+    });
+    expect(forge.calls).toEqual([["mergeBaseCheck", { owner: "fork-acct", name: "agent-identity" },
+      {
+        branch: "feat", baseSha: BASE, paths: ["a.ts"], resolved: ["b.ts"], message: "m",
+        allowPartialCheck: false, deleted: ["a.ts"],
+      },
+      { name: "482913", email: "482913@agents.example" }]]);
+    expect(ledger.events).toEqual([]);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ op: "merge_base", outcome: "ok" }));
+  });
+
+  it("is fork-pinned like the merge: a denial reaches no adapter", async () => {
+    const { deps, forge } = makeDeps({ policy: forkNamespacePolicy({ githubForkOwner: "fork-acct" }) });
+    const app = createProxyApp(deps);
+    const body = JSON.stringify({ ...ok, owner: "critical-labs" });
+    const res = await app.request(path, { ...signed("POST", path, body), body });
+    expect(res.status).toBe(403);
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it("400s a malformed body", async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const { paths: _p, ...noPaths } = ok;
+    for (const bad of [
+      noPaths, { ...ok, paths: "a.ts" }, { ...ok, paths: [""] }, { ...ok, baseSha: "main" },
+      { ...ok, branch: "../main" }, { ...ok, allowPartialCheck: 1 },
+      { ...ok, deleted: "a.ts" }, { ...ok, deleted: [""] },
+      // a deletion must be one of the paths, and the path list is capped
+      { ...ok, deleted: ["b.ts"] }, { ...ok, paths: ["a.ts"], deleted: ["a.ts", "z.ts"] },
+      { ...ok, paths: Array.from({ length: MERGE_CHECK_MAX_PATHS + 1 }, (_, i) => `f${i}.ts`) },
+    ]) {
+      const bb = JSON.stringify(bad);
+      const res = await app.request(path, { ...signed("POST", path, bb), body: bb });
+      expect(res.status, bb).toBe(400);
+    }
+    expect(forge.calls).toHaveLength(0);
+  });
+
+  it(`accepts exactly MERGE_CHECK_MAX_PATHS (${MERGE_CHECK_MAX_PATHS}) paths`, async () => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const paths = Array.from({ length: MERGE_CHECK_MAX_PATHS }, (_, i) => `f${i}.ts`);
+    const bb = JSON.stringify({ ...ok, paths, deleted: [paths[0]] });
+    const res = await app.request(path, { ...signed("POST", path, bb), body: bb });
+    expect(res.status).toBe(200);
+    expect(forge.calls).toHaveLength(1);
+  });
+});
+
 class FakeLedger {
   events: ActivityEvent[] = [];
   failWith?: Error;
@@ -1054,4 +1249,47 @@ describe("policy enforcement", () => {
     expect((await res.json()).error).toBe("denied");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+});
+
+describe("file modes on the commit routes (#157)", () => {
+  const send = async (path: string, payload: unknown) => {
+    const { deps, forge } = makeDeps();
+    const app = createProxyApp(deps);
+    const b = JSON.stringify(payload);
+    const res = await app.request(path, { ...signed("POST", path, b), body: b });
+    return { res, forge };
+  };
+  const target = { owner: "o", repo: "r", branch: "b", message: "m" };
+
+  it("passes a regular-file mode through to the adapter on both routes", async () => {
+    const a = await send("/forge/github/commit", {
+      ...target, files: [{ path: "x.sh", content: "#!/bin/sh\n", mode: "100755" }],
+    });
+    expect(a.res.status).toBe(200);
+    expect(a.forge.calls[0]![2]).toMatchObject({
+      files: [{ path: "x.sh", content: "#!/bin/sh\n", mode: "100755" }],
+    });
+    const b = await send("/forge/github/commit-changes", {
+      ...target, changes: [{ path: "x.sh", blobSha: "b1", mode: "100755" }, { path: "y", content: "y", mode: "100644" }],
+    });
+    expect(b.res.status).toBe(200);
+    expect(b.forge.calls[0]![2]).toMatchObject({
+      changes: [{ path: "x.sh", blobSha: "b1", mode: "100755" }, { path: "y", content: "y", mode: "100644" }],
+    });
+  });
+
+  it.each(["120000", "160000", "040000", "100664", "755", "", 33261, null])(
+    "400s mode %j before calling the adapter", async (mode) => {
+      const a = await send("/forge/github/commit", {
+        ...target, files: [{ path: "x", content: "x", mode }],
+      });
+      expect(a.res.status).toBe(400);
+      expect(a.forge.calls).toHaveLength(0);
+      for (const change of [{ path: "x", blobSha: "b1", mode }, { path: "x", content: "x", mode },
+        { path: "x", deleted: true, mode }]) {
+        const b = await send("/forge/github/commit-changes", { ...target, changes: [change] });
+        expect(b.res.status).toBe(400);
+        expect(b.forge.calls).toHaveLength(0);
+      }
+    });
 });

@@ -1,10 +1,13 @@
 import type {
   BlobResult, BlobSpec, CommentResult, CommitChangesSpec, CommitResult, CommitSpec,
-  ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, PrResult, PrSpec, PrUpdateSpec,
-  RepoInfo, RepoRef, RepoVisibility, SyncResult,
+  FileMode, ForkResult, IssueResult, IssueSpec, IssueUpdateSpec, MergeBaseCheckResult, MergeBaseCheckSpec,
+  MergeBaseResult, MergeBaseSpec, ModeChange, PrResult, PrSpec, PrUpdateSpec, RepoInfo, RepoRef, RepoVisibility, SyncResult,
 } from "@agent-identity/shared";
 import { canonicalCommitObject } from "./commit-object.js";
 import { appliedWarning, matchLabels } from "./issue-labels.js";
+import {
+  COMPARE_FILES_CAP, droppedPaths, hasResolvedTrailer, mergeMessage, workflowPaths, type CompareFile,
+} from "./merge-base.js";
 import { withProxyFooters } from "./pr-footers.js";
 import {
   ForgeError, type Author, type CredentialStore, type Forge,
@@ -16,6 +19,10 @@ const MERGE_TYPES: ReadonlySet<string> = new Set(["fast-forward", "merge", "none
 function isMergeType(value: unknown): value is SyncResult["mergeType"] {
   return typeof value === "string" && MERGE_TYPES.has(value);
 }
+
+/** One tree entry before its mode is resolved: `content` (inline UTF-8) or
+ *  `sha` (a blob; null deletes the path), with the mode the caller gave. */
+type TreeEntry = { path: string; content?: string; sha?: string | null; mode?: FileMode };
 
 /** Upper bound on label-list pages read per issue write (100 per page). */
 const LABEL_PAGES = 10;
@@ -136,47 +143,130 @@ export class GithubForge implements Forge {
     return { defaultBranch: repo.default_branch, headSha: head.object.sha };
   }
 
-  /** Head sha of the branch, auto-creating it when missing (issue #93):
-   *  the ref is created from THIS repo's default-branch head — never the
-   *  source repo's — so a fresh fork needs no raw-PAT branch setup. Runs
-   *  only inside createCommit, which the proxy policy-gates before any call. */
-  private async resolveBranchHead(r: string, branch: string, agentId: string): Promise<string> {
+  /** Head sha of the branch WITHOUT creating it (#157): a missing branch
+   *  reads as the head of THIS repo's default branch, never the source
+   *  repo's, flagged `missing` so commitTree creates the ref (issue #93) only
+   *  after every refusal has had its chance. An empty repo (fresh fork still
+   *  importing) 404s here — the existing retryable not_found. */
+  private async peekBranchHead(
+    r: string, branch: string, agentId: string,
+  ): Promise<{ sha: string; missing: boolean }> {
     // Encoded so the branch stays ONE path unit: an unencoded branch would
     // let dot segments re-target the ref URLs outside `r` (fetch normalizes
     // them before the request leaves the process).
     const ref = `${r}/git/ref/heads/${encodeURIComponent(branch)}`;
     try {
       const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
-      return head.object.sha;
+      return { sha: head.object.sha, missing: false };
     } catch (err) {
       if (!(err instanceof ForgeError && err.kind === "not_found")) throw err;
     }
-    // An empty repo (fresh fork still importing) 404s here — the existing
-    // retryable not_found, not a new error class.
     const repo = await this.gh<{ default_branch: string }>("GET", r, agentId, undefined, true);
     const def = await this.gh<{ object: { sha: string } }>(
       "GET", `${r}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`, agentId, undefined, true);
+    return { sha: def.object.sha, missing: true };
+  }
+
+  /** Create the missing branch at `sha` and return the head to commit onto.
+   *  Runs only inside commitTree, which the proxy policy-gates before any call. */
+  private async createBranch(r: string, branch: string, sha: string, agentId: string): Promise<string> {
     try {
-      await this.gh("POST", `${r}/git/refs`, agentId,
-        { ref: `refs/heads/${branch}`, sha: def.object.sha }, true);
-      return def.object.sha;
+      await this.gh("POST", `${r}/git/refs`, agentId, { ref: `refs/heads/${branch}`, sha }, true);
+      return sha;
     } catch (err) {
       // The ref appeared between check and create — commit onto it as-is.
       if (err instanceof ForgeError && err.upstream === 422 && /already exists/i.test(err.message)) {
-        const head = await this.gh<{ object: { sha: string } }>("GET", ref, agentId, undefined, true);
+        const head = await this.gh<{ object: { sha: string } }>(
+          "GET", `${r}/git/ref/heads/${encodeURIComponent(branch)}`, agentId, undefined, true);
         return head.object.sha;
       }
       throw err;
     }
   }
 
+  /** The current tree entry (mode + type) of each path under `rootTree`, or
+   *  null for a path that does not exist (#157). Walks one directory level
+   *  at a time with non-recursive reads, each tree read once, so a large
+   *  repo never depends on a recursive listing GitHub may truncate. A
+   *  truncated level that lacks the name proves nothing, so it is refused
+   *  rather than read as "new" (which would silently default to 100644). */
+  private async currentEntries(
+    r: string, rootTree: string, paths: string[], agentId: string,
+  ): Promise<Map<string, { mode: string; type: string } | null>> {
+    type Listing = { truncated?: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+    const listings = new Map<string, Promise<Listing>>();
+    const list = (sha: string) => {
+      let l = listings.get(sha);
+      if (!l) {
+        l = this.gh<Listing>("GET", `${r}/git/trees/${encodeURIComponent(sha)}`, agentId, undefined, true);
+        listings.set(sha, l);
+      }
+      return l;
+    };
+    const out = new Map<string, { mode: string; type: string } | null>();
+    for (const path of paths) {
+      if (out.has(path)) continue;
+      const parts = path.split("/");
+      let treeSha = rootTree;
+      let found: { mode: string; type: string } | null = null;
+      for (let i = 0; i < parts.length; i++) {
+        const listing = await list(treeSha);
+        const e = listing.tree.find((t) => t.path === parts[i]);
+        if (!e) {
+          if (listing.truncated) {
+            throw new ForgeError("invalid",
+              `cannot determine the current mode of ${path}: github truncated the tree listing`, 422);
+          }
+          break;
+        }
+        if (i === parts.length - 1) { found = { mode: e.mode, type: e.type }; break; }
+        // A non-directory on the way down: the path cannot exist under it.
+        if (e.type !== "tree") break;
+        treeSha = e.sha;
+      }
+      out.set(path, found);
+    }
+    return out;
+  }
+
+  /** Resolve each add/modify's mode (#157): the mode given, else the path's
+   *  current mode, else 100644. A path that is currently anything but a
+   *  regular file (symlink, submodule, directory) is refused — the proxy
+   *  writes regular files only. Deletions keep their entry unchanged. */
+  private async withModes(
+    r: string, rootTree: string, entries: TreeEntry[], agentId: string,
+  ): Promise<{ entries: Record<string, unknown>[]; modeChanges: ModeChange[] }> {
+    const writes = entries.filter((e) => e.sha !== null);
+    const current = writes.length === 0
+      ? new Map<string, { mode: string; type: string } | null>()
+      : await this.currentEntries(r, rootTree, writes.map((e) => e.path), agentId);
+    const modeChanges: ModeChange[] = [];
+    const out = entries.map((e) => {
+      if (e.sha === null) return GithubForge.entry(e);
+      const cur = current.get(e.path) ?? null;
+      if (cur && cur.mode !== "100644" && cur.mode !== "100755") {
+        const what = cur.mode === "120000" ? "a symlink"
+          : cur.mode === "160000" ? "a submodule"
+          : cur.type === "tree" ? "a directory" : `mode ${cur.mode}`;
+        throw new ForgeError("invalid",
+          `${e.path} is ${what} on the branch; forge commits write regular files only`, 422);
+      }
+      const from = (cur?.mode ?? null) as FileMode | null;
+      const mode: FileMode = e.mode ?? from ?? "100644";
+      // A new path counts as 100644 before: only a new 100755 path is reported.
+      if (mode !== (from ?? "100644")) {
+        modeChanges.push({ path: e.path, from, to: mode });
+      }
+      return GithubForge.entry({ ...e, mode });
+    });
+    return { entries: out, modeChanges };
+  }
+
   /** One tree entry as the git-data API expects it. An add/modify sets
    *  either `content` (inline UTF-8) or `sha` (a pre-uploaded blob); a
    *  deletion sets `sha: null`, which removes the path from the base tree. */
-  private static entry(
-    e: { path: string; content?: string; sha?: string | null },
-  ): Record<string, unknown> {
-    return { mode: "100644", type: "blob", ...e };
+  private static entry(e: TreeEntry): Record<string, unknown> {
+    return { type: "blob", ...e, mode: e.mode ?? "100644" };
   }
 
   /** The single tree→commit→ref write path shared by createCommit (inline
@@ -186,8 +276,11 @@ export class GithubForge implements Forge {
    *  reached — no blob/tree/commit/ref write happens for a rejected target. */
   private async commitTree(
     r: string, branch: string, message: string,
-    entries: { path: string; content?: string; sha?: string | null }[],
+    entries: TreeEntry[],
     actor: Author,
+    // A merge (#156) names its parents and base tree; the branch is not read
+    // or auto-created, and the tree is built on the base, not the branch.
+    merge?: { parents: string[]; baseTree: string },
   ): Promise<CommitResult> {
     // Resolve the signer FIRST: a partially-configured signer fails closed
     // (throws), and doing it before any upstream call guarantees a
@@ -195,14 +288,29 @@ export class GithubForge implements Forge {
     // move. When signing is off this returns undefined (unsigned, as before).
     const signer = await this.opts.credentials.resolveCommitSigner("github", actor.name);
 
-    const headSha = await this.resolveBranchHead(r, branch, actor.name);
-    const baseCommit = await this.gh<{ tree: { sha: string } }>(
-      "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true);
+    // Reads only until every mode is resolved (#157): a refused path must
+    // not leave a new branch behind.
+    const peek = merge
+      ? { sha: merge.parents[0]!, missing: false }
+      : await this.peekBranchHead(r, branch, actor.name);
+    const treeOf = async (sha: string) => (await this.gh<{ tree: { sha: string } }>(
+      "GET", `${r}/git/commits/${sha}`, actor.name, undefined, true)).tree.sha;
+    let baseTree = merge?.baseTree ?? await treeOf(peek.sha);
+    let resolved = await this.withModes(r, baseTree, entries, actor.name);
+    let headSha = peek.sha;
+    if (peek.missing) {
+      headSha = await this.createBranch(r, branch, peek.sha, actor.name);
+      // Raced: the branch appeared at another head; resolve against that one.
+      if (headSha !== peek.sha) {
+        baseTree = await treeOf(headSha);
+        resolved = await this.withModes(r, baseTree, entries, actor.name);
+      }
+    }
     const tree = await this.gh<{ sha: string }>("POST", `${r}/git/trees`, actor.name, {
-      base_tree: baseCommit.tree.sha,
-      tree: entries.map((e) => GithubForge.entry(e)),
+      base_tree: baseTree,
+      tree: resolved.entries,
     }, true);
-    const parents = [headSha];
+    const parents = merge?.parents ?? [headSha];
     const author: Author = { name: actor.name, email: actor.email };
     // Baseline (unsigned) body: author is the acting identity, committer is
     // left to the commit-path token's account. Unchanged when no signer is
@@ -234,13 +342,13 @@ export class GithubForge implements Forge {
       "POST", `${r}/git/commits`, actor.name, body, true);
     await this.gh("PATCH", `${r}/git/refs/heads/${encodeURIComponent(branch)}`, actor.name,
       { sha: commit.sha, force: false }, true);
-    return { sha: commit.sha, url: commit.html_url };
+    return { sha: commit.sha, url: commit.html_url, modeChanges: resolved.modeChanges };
   }
 
   async createCommit(ref: RepoRef, spec: CommitSpec, actor: Author): Promise<CommitResult> {
     const r = this.repoPath(ref);
     return this.commitTree(r, spec.branch, spec.message,
-      spec.files.map((f) => ({ path: f.path, content: f.content })), actor);
+      spec.files.map((f) => ({ path: f.path, content: f.content, mode: f.mode })), actor);
   }
 
   async putBlob(ref: RepoRef, spec: BlobSpec, actor: Author): Promise<BlobResult> {
@@ -258,8 +366,8 @@ export class GithubForge implements Forge {
     const r = this.repoPath(ref);
     const entries = spec.changes.map((c) => {
       if ("deleted" in c) return { path: c.path, sha: null };
-      if ("blobSha" in c) return { path: c.path, sha: c.blobSha };
-      return { path: c.path, content: c.content };
+      if ("blobSha" in c) return { path: c.path, sha: c.blobSha, mode: c.mode };
+      return { path: c.path, content: c.content, mode: c.mode };
     });
     return this.commitTree(r, spec.branch, spec.message, entries, actor);
   }
@@ -479,6 +587,252 @@ export class GithubForge implements Forge {
       }
       throw err;
     }
+  }
+
+  /** Every read and refusal of forge_merge_base (#156), shared by the dry
+   *  run and the write so the two can never disagree. Reads only. The proxy
+   *  policy has pinned `ref` to the fork namespace before this runs. Neither
+   *  parent is the caller's choice: the first is the branch's current head
+   *  on the fork, the second the current head of the base branch of the
+   *  identity's own open PR from this branch on the fork's parent repo. The
+   *  caller's `baseSha` (and optional `headSha`) only pin what it merged
+   *  against, and a mismatch is refused. */
+  private async planMergeBase(r: string, ref: RepoRef, spec: MergeBaseCheckSpec, actor: Author) {
+    const name = `${ref.owner}/${ref.name}@${spec.branch}`;
+    const refuse = (why: string) => new ForgeError("invalid", `cannot merge the base into ${name}: ${why}`, 422);
+    const moved = (what: string, pinned: string, now: string) => new ForgeError("non_fast_forward",
+      `${what} moved: you merged against ${pinned} but it is now ${now}; `
+      + "fetch, merge again, and retry", 409);
+    // The proxy writes the trailers from `resolved` alone, so the list a
+    // reviewer reads is exactly what the caller declared.
+    if (spec.message !== undefined && hasResolvedTrailer(spec.message)) {
+      throw refuse("the message carries its own Resolved-by-hand: lines; list those paths in "
+        + "`resolved` instead and the proxy writes the trailers");
+    }
+
+    // The upstream is whatever GitHub says the fork's parent is.
+    type RepoLink = { owner: { login: string }; name: string };
+    const repo = await this.gh<{ parent?: RepoLink; source?: RepoLink }>("GET", r, actor.name);
+    if (!repo.parent) throw refuse(`${ref.owner}/${ref.name} is not a fork`);
+    const parent: RepoRef = { owner: repo.parent.owner.login, name: repo.parent.name };
+    const p = this.repoPath(parent);
+    const head = encodeURIComponent(`${ref.owner}:${spec.branch}`);
+    // On a public repo anyone can open a PR from the fork's branch. Only PRs
+    // opened by this identity's own forge account (the one that opens its PRs,
+    // as updatePullRequest checks), whose head really is this fork, count: an
+    // outsider's PR must not pick the base, block the call, or be recorded.
+    // The account, not the fork owner, so a fork owned by an organisation works.
+    const lc = (v: string) => v.toLowerCase();
+    const forkName = lc(`${ref.owner}/${ref.name}`);
+    const me = lc(await this.credentialLogin(actor.name));
+    const baseQuery = spec.base !== undefined ? `&base=${encodeURIComponent(spec.base)}` : "";
+    const listed = await this.gh<{
+      number: number; base: { ref: string }; user?: { login?: string } | null;
+      head?: { ref?: string; repo?: { full_name?: string } | null };
+    }[]>("GET", `${p}/pulls?head=${head}&state=open&per_page=100${baseQuery}`, actor.name);
+    // One page only. A full one may hide ours behind PRs others opened from
+    // this branch, so it is refused rather than read as "none of ours".
+    // Without base, naming one filters the others upstream.
+    if (listed.length >= 100) {
+      throw refuse(spec.base === undefined
+        ? "at least 100 open pull requests leave this branch; pass base to pick the one to update"
+        : `at least 100 open pull requests leave this branch into ${spec.base}; only one page is read, `
+          + "so close the extra ones first");
+    }
+    const pulls = listed
+      .filter((pr) => lc(pr.user?.login ?? "") === me && lc(pr.head?.repo?.full_name ?? "") === forkName
+        && pr.head?.ref === spec.branch)
+      .filter((pr) => spec.base === undefined || pr.base.ref === spec.base);
+    if (pulls.length === 0) {
+      const src = repo.source ? `${repo.source.owner.login}/${repo.source.name}` : undefined;
+      const viaParent = src !== undefined && lc(src) !== lc(`${parent.owner}/${parent.name}`)
+        ? `; ${ref.owner}/${ref.name} is a fork of a fork, and only pull requests into its `
+          + `immediate parent are looked up, not into the root ${src}`
+        : "";
+      throw refuse(`no open pull request by ${me} from ${ref.owner}:${spec.branch} into `
+        + `${parent.owner}/${parent.name}${spec.base !== undefined ? `@${spec.base}` : ""}${viaParent}`);
+    }
+    const bases = [...new Set(pulls.map((pr) => pr.base.ref))];
+    if (bases.length > 1) {
+      throw refuse(`open pull requests from this branch target several bases (${bases.join(", ")}); `
+        + "pass base to pick one");
+    }
+    if (pulls.length > 1) {
+      throw refuse(`several open pull requests from this branch target ${bases[0]} `
+        + `(${pulls.map((pr) => `#${pr.number}`).join(", ")}); close the extra ones first`);
+    }
+    const pr = pulls[0]!;
+    const baseLabel = `${parent.owner}/${parent.name}:${pr.base.ref}`;
+    const baseHead = (await this.gh<{ object: { sha: string } }>(
+      "GET", `${p}/git/ref/heads/${encodeURIComponent(pr.base.ref)}`, actor.name)).object.sha;
+    if (spec.baseSha !== baseHead) throw moved(`the base ${baseLabel}`, spec.baseSha, baseHead);
+
+    let headSha: string;
+    try {
+      headSha = (await this.gh<{ object: { sha: string } }>(
+        "GET", `${r}/git/ref/heads/${encodeURIComponent(spec.branch)}`, actor.name, undefined, true)).object.sha;
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") throw refuse("the branch does not exist on the fork");
+      throw err;
+    }
+    if (spec.headSha !== undefined && spec.headSha !== headSha) throw moved(name, spec.headSha, headSha);
+
+    // The base head must be reachable from the fork for the tree and commit
+    // to reference it. GitHub serves objects across a fork network, so this
+    // normally holds; when it does not, a sync of the fork's base branch
+    // brings the commit in.
+    let baseTree: string;
+    try {
+      baseTree = (await this.gh<{ tree: { sha: string } }>(
+        "GET", `${r}/git/commits/${baseHead}`, actor.name, undefined, true)).tree.sha;
+    } catch (err) {
+      if (err instanceof ForgeError && err.kind === "not_found") {
+        throw refuse(`the base head ${baseHead} is not reachable from the fork; run forge_sync on `
+          + `${ref.owner}/${ref.name} branch ${pr.base.ref}, then retry`);
+      }
+      throw err;
+    }
+
+    // base...head: ahead_by = the branch's own commits, behind_by = base
+    // commits the branch lacks; files = the PR's own changes.
+    const own = await this.gh<{
+      ahead_by: number; behind_by: number; merge_base_commit: { sha: string }; files?: CompareFile[] | null;
+    }>("GET", `${r}/compare/${baseHead}...${headSha}`, actor.name);
+    if (own.behind_by === 0) throw refuse(`it is already up to date with ${baseLabel}`);
+    if (own.ahead_by === 0) {
+      throw refuse(`the branch has no commits of its own beyond ${baseLabel}; nothing to merge`);
+    }
+    const theirs = await this.gh<{ files?: CompareFile[] | null }>(
+      "GET", `${r}/compare/${own.merge_base_commit.sha}...${baseHead}`, actor.name);
+    // Anything but an array (missing, null, an object) lists nothing: it is
+    // no evidence of a clean merge, and counts as partial below.
+    const ownListed = Array.isArray(own.files);
+    const theirsListed = Array.isArray(theirs.files);
+    const prFiles: CompareFile[] = ownListed ? own.files! : [];
+    const baseFiles: CompareFile[] = theirsListed ? theirs.files! : [];
+    const resolved = spec.resolved ?? [];
+    const sent = new Set(spec.paths);
+    // A regular file only, for every path the merge writes (#157): the same
+    // check commitTree makes, made here so the dry run refuses it before any
+    // blob is uploaded. Deletions need none.
+    const deleted = new Set(spec.deleted ?? []);
+    await this.withModes(r, baseTree,
+      spec.paths.filter((x) => !deleted.has(x)).map((path) => ({ path, sha: "0".repeat(40) })), actor.name);
+    // The loss check is computed before any write, so refusing costs nothing.
+    // "Take theirs" is expressible: list the path in `resolved`.
+    const dropped = droppedPaths(prFiles, baseFiles, sent, new Set(resolved));
+    // Both sides reached the same blob, so the sha check above passes; but
+    // compares carry no modes, and the merged tree keeps the base's entry
+    // for a path not sent. A PR-side mode the base lacks would be lost.
+    const sameBlob = prFiles.filter((f) => f.status !== "removed" && f.sha
+      && !sent.has(f.filename) && !resolved.includes(f.filename)
+      && baseFiles.some((b) => b.filename === f.filename && b.status !== "removed" && b.sha === f.sha))
+      .map((f) => f.filename);
+    if (sameBlob.length > 0) {
+      const headTree = (await this.gh<{ tree: { sha: string } }>(
+        "GET", `${r}/git/commits/${headSha}`, actor.name, undefined, true)).tree.sha;
+      const [ours, theirsModes] = await Promise.all([
+        this.currentEntries(r, headTree, sameBlob, actor.name),
+        this.currentEntries(r, baseTree, sameBlob, actor.name),
+      ]);
+      for (const path of sameBlob) {
+        if (ours.get(path)?.mode !== theirsModes.get(path)?.mode) dropped.push(`${path} (mode)`);
+      }
+    }
+    if (dropped.length > 0) {
+      throw new ForgeError("merge_incomplete",
+        `cannot merge the base into ${name}: the merge would drop the pull request's changes to `
+        + `${dropped.length} path(s) (${dropped.join(", ")}). Send them, or list them in \`resolved\` `
+        + "if taking the base's version was intended");
+    }
+    // A compare that lists no files at all saw nothing: it is no evidence of
+    // a clean merge, so it counts as partial like one cut at the cap.
+    const partialCheck = !ownListed || !theirsListed
+      || prFiles.length >= COMPARE_FILES_CAP || baseFiles.length >= COMPARE_FILES_CAP;
+    if (partialCheck && spec.allowPartialCheck !== true) {
+      throw new ForgeError("merge_incomplete",
+        `cannot merge the base into ${name}: GitHub lists at most ${COMPARE_FILES_CAP} files per compare `
+        + "(or listed none), so the check for dropped pull-request changes would be partial. "
+        + "Pass allowPartialCheck: true "
+        + "to merge anyway, then check the pull request's file list");
+    }
+    return {
+      name, parent, pr, baseLabel, baseHead, headSha, baseTree, resolved, partialCheck,
+      workflows: workflowPaths(baseFiles),
+    };
+  }
+
+  /** The read-only dry run of forge_merge_base (#156): the planned parents
+   *  and every refusal, from the changed paths only. Writes nothing, and
+   *  resolves no signer since there is nothing to sign. */
+  async mergeBaseCheck(ref: RepoRef, spec: MergeBaseCheckSpec, actor: Author): Promise<MergeBaseCheckResult> {
+    const plan = await this.planMergeBase(this.repoPath(ref), ref, spec, actor);
+    return {
+      parents: [plan.headSha, plan.baseHead], base: plan.baseLabel,
+      pullRequest: plan.pr.number, partialCheck: plan.partialCheck,
+    };
+  }
+
+  /** forge_merge_base (#156): a real two-parent merge commit on a PR branch
+   *  of the identity's FORK. planMergeBase makes every refusal from reads,
+   *  before the first write, and is re-run here even after a dry run; the
+   *  writes are the tree, the commit (both via commitTree's signing path)
+   *  and a `force: false` ref update, so a push that lands meanwhile fails
+   *  instead of being merged over. */
+  async mergeBase(ref: RepoRef, spec: MergeBaseSpec, actor: Author): Promise<MergeBaseResult> {
+    const r = this.repoPath(ref);
+    // A partial signer config must fail before any upstream call at all.
+    await this.opts.credentials.resolveCommitSigner("github", actor.name);
+    const { changes, ...rest } = spec;
+    const plan = await this.planMergeBase(r, ref, {
+      ...rest, paths: changes.map((c) => c.path),
+      deleted: changes.filter((c) => "deleted" in c).map((c) => c.path),
+    }, actor);
+
+    const entries = changes.map((c) => {
+      const mode = "deleted" in c || c.mode === undefined ? {} : { mode: c.mode };
+      if ("deleted" in c) return { path: c.path, sha: null };
+      if ("blobSha" in c) return { path: c.path, sha: c.blobSha, ...mode };
+      return { path: c.path, content: c.content, ...mode };
+    });
+    const message = mergeMessage(
+      spec.message ?? `Merge ${plan.parent.owner}/${plan.parent.name}@${plan.pr.base.ref} into ${spec.branch}`,
+      plan.resolved);
+    let commit: CommitResult;
+    try {
+      commit = await this.commitTree(r, spec.branch, message, entries, actor,
+        { parents: [plan.headSha, plan.baseHead], baseTree: plan.baseTree });
+    } catch (err) {
+      // GitHub's refusal of a workflow change arrives as a 403, 404 or 422
+      // whose text varies by credential type; with workflow files in the
+      // base side, say what it means. A real non-fast-forward, rate limit or
+      // bad credential keeps its own meaning.
+      // A 422 only when GitHub's own text says it is about workflows; any
+      // other 422 keeps its meaning (and GitHub's text).
+      if (plan.workflows.length > 0 && err instanceof ForgeError
+        && (err.kind === "forbidden" || err.kind === "not_found"
+          || (err.kind === "invalid" && /workflow/i.test(err.message)))) {
+        throw new ForgeError("forbidden",
+          `github refused the merge into ${plan.name}: it brings in base changes to `
+          + `${plan.workflows.join(", ")}, and the commit credential lacks the workflow permission. `
+          + "The operator must grant it (GitHub App: Workflows read/write; PAT: workflow scope); "
+          + "the proxy cannot work around this", err.upstream);
+      }
+      throw err;
+    }
+    // Read back what the forge recorded, so the caller compares its local
+    // tree against the forge's word, not the proxy's.
+    const written = await this.gh<{ tree: { sha: string }; parents: { sha: string }[] }>(
+      "GET", `${r}/git/commits/${commit.sha}`, actor.name, undefined, true);
+    return {
+      sha: commit.sha, url: commit.url,
+      parents: written.parents.map((x) => x.sha), treeSha: written.tree.sha,
+      base: plan.baseLabel, pullRequest: plan.pr.number, partialCheck: plan.partialCheck,
+      ...(plan.partialCheck
+        ? { warning: `the dropped-change check was partial: GitHub lists at most ${COMPARE_FILES_CAP} `
+          + "files per compare; check the pull request's file list" }
+        : {}),
+    };
   }
 
   async repoVisibility(ref: RepoRef, actor: Author): Promise<RepoVisibility> {

@@ -231,3 +231,42 @@ describe("cost budget", () => {
       });
   });
 });
+
+describe("outbound email (operator contact channel)", () => {
+  it("grants the API ses:SendEmail on the domain identity AND its parent (SES subdomain coverage)", () => {
+    // SES resolves the send against whichever covering identity is verified:
+    // mail.example.com itself, or the parent example.com. Both must be
+    // granted or a parent-verified deployment gets AccessDenied in prod.
+    synth().hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([Match.objectLike({
+          Action: "ses:SendEmail",
+          Resource: Match.arrayWith([
+            Match.objectLike({
+              "Fn::Join": Match.arrayWith([Match.arrayWith([
+                Match.stringLikeRegexp(":identity/mail.example.com$"),
+              ])]),
+            }),
+            Match.objectLike({
+              "Fn::Join": Match.arrayWith([Match.arrayWith([
+                Match.stringLikeRegexp(":identity/example.com$"),
+              ])]),
+            }),
+          ]),
+        })]),
+      }),
+    });
+  });
+
+  it("defaults the outbound rate-limit env", () => {
+    synth().hasResourceProperties("AWS::Lambda::Function", {
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          OUTBOUND_HOURLY_LIMIT: "10",
+          OUTBOUND_DAILY_LIMIT: "50",
+          OUTBOUND_FLEET_DAILY_LIMIT: "200",
+        }),
+      }),
+    });
+  });
+});

@@ -291,6 +291,77 @@ describe("forge methods", () => {
     expect(JSON.parse(init2.body as string)).toEqual({ owner: "fork-acct", repo: "r" });
   });
 
+  describe("forgeMergeBase (#156)", () => {
+    const spec = { branch: "feat", baseSha: "b".repeat(40), changes: [{ path: "a", blobSha: "x" }] };
+    const result = {
+      sha: "m1", url: "u", parents: ["a".repeat(40), "b".repeat(40)], treeSha: "t1",
+      base: "o/r:main", pullRequest: 7, partialCheck: false,
+    };
+    const client = (fetch: unknown) =>
+      new AgentIdentityClient({ apiUrl: "https://api.example", keypair: kp, fetch: fetch as never });
+    const answer = (status: number, body: string) =>
+      vi.fn(async () => new Response(body, { status }));
+
+    it("posts the spec to the merge-base path", async () => {
+      const fetchMock = makeFetch(result);
+      expect(await client(fetchMock).forgeMergeBase("github", { owner: "fork-acct", name: "r" }, spec))
+        .toEqual(result);
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe("https://api.example/forge/github/merge-base");
+      expect(JSON.parse(init.body as string)).toEqual({ owner: "fork-acct", repo: "r", ...spec });
+    });
+
+    it("says plainly when the proxy predates the route (bare 404)", async () => {
+      await expect(client(answer(404, "404 Not Found"))
+        .forgeMergeBase("github", { owner: "fork-acct", name: "r" }, spec))
+        .rejects.toThrow(/does not support forge_merge_base.*deploy/);
+    });
+
+    it("keeps a route's own 404 (a JSON error) as it is", async () => {
+      await expect(client(answer(404, JSON.stringify({ error: "not_found", detail: "x" })))
+        .forgeMergeBase("github", { owner: "fork-acct", name: "r" }, spec))
+        .rejects.toThrow(/API 404: .*not_found/);
+    });
+
+    it("refuses a success that lacks the confirming fields, never plain success", async () => {
+      await expect(client(makeFetch({ sha: "m1", url: "u" }))
+        .forgeMergeBase("github", { owner: "fork-acct", name: "r" }, spec))
+        .rejects.toThrow(/parents.*treeSha/);
+      await expect(client(makeFetch({ ...result, partialCheck: undefined }))
+        .forgeMergeBase("github", { owner: "fork-acct", name: "r" }, spec))
+        .rejects.toThrow(/partialCheck/);
+    });
+
+    describe("forgeMergeBaseCheck (the dry run)", () => {
+      const check = { branch: "feat", baseSha: "b".repeat(40), paths: ["a"] };
+      const plan = { parents: ["a".repeat(40), "b".repeat(40)], base: "o/r:main", pullRequest: 7, partialCheck: false };
+
+      it("posts the paths-only spec to the merge-base-check path", async () => {
+        const fetchMock = makeFetch(plan);
+        expect(await client(fetchMock).forgeMergeBaseCheck("github", { owner: "fork-acct", name: "r" }, check))
+          .toEqual(plan);
+        const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+        expect(url).toBe("https://api.example/forge/github/merge-base-check");
+        expect(JSON.parse(init.body as string)).toEqual({ owner: "fork-acct", repo: "r", ...check });
+      });
+
+      it("says plainly when the proxy predates the route, and keeps a route's own 404", async () => {
+        await expect(client(answer(404, "404 Not Found"))
+          .forgeMergeBaseCheck("github", { owner: "fork-acct", name: "r" }, check))
+          .rejects.toThrow(/does not support forge_merge_base.*deploy/);
+        await expect(client(answer(404, JSON.stringify({ error: "not_found", detail: "x" })))
+          .forgeMergeBaseCheck("github", { owner: "fork-acct", name: "r" }, check))
+          .rejects.toThrow(/API 404: .*not_found/);
+      });
+
+      it("refuses an answer without the planned parents and partialCheck", async () => {
+        await expect(client(makeFetch({ base: "o/r:main" }))
+          .forgeMergeBaseCheck("github", { owner: "fork-acct", name: "r" }, check))
+          .rejects.toThrow(/did not confirm/);
+      });
+    });
+  });
+
   it("setStatus posts a claimed status self-report", async () => {
     const fetchMock = makeFetch({ event: {} });
     const client = new AgentIdentityClient({
@@ -326,4 +397,33 @@ describe("forge methods", () => {
     expect(url).toBe("https://api.example/agents/me/activity?limit=5&cursor=abc");
   });
 
+});
+
+describe("sendOutbound", () => {
+  it("POSTs /outbound with only the provided fields", async () => {
+    const fetchMock = makeFetch({ id: "OUT1", to: "operator", mode: "ask" });
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    const res = await client.sendOutbound({
+      subject: "s", body: "b", mode: "ask", sessionName: "triage",
+    });
+    expect(res).toEqual({ id: "OUT1", to: "operator", mode: "ask" });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.example/outbound");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      subject: "s", body: "b", mode: "ask", sessionName: "triage",
+    });
+  });
+
+  it("omits optional fields entirely when unset", async () => {
+    const fetchMock = makeFetch({ id: "OUT1", to: "operator", mode: "notify" });
+    const client = new AgentIdentityClient({
+      apiUrl: "https://api.example", keypair: kp, fetch: fetchMock as never,
+    });
+    await client.sendOutbound({ subject: "s", body: "b" });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({ subject: "s", body: "b" });
+  });
 });

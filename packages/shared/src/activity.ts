@@ -7,8 +7,8 @@ import { sanitizeMailText } from "./mail.js";
 
 export const ATTESTED_ACTIVITY_TYPES = [
   "forge_commit", "forge_fork", "forge_sync", "forge_pr", "forge_pr_update", "forge_comment",
-  "forge_issue", "forge_issue_update",
-  "email_received", "email_rejected", "capability_granted",
+  "forge_issue", "forge_issue_update", "forge_merge_base",
+  "email_received", "email_rejected", "email_sent", "capability_granted",
 ] as const;
 
 export const CLAIMED_ACTIVITY_TYPES = ["status", "task_note"] as const;

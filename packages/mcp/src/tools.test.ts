@@ -526,12 +526,16 @@ describe("forge_deliver (#118)", () => {
   const gitWith = (isRepo: string, diff: string) =>
     vi.fn(async (args: string[]) =>
       args[0] === "rev-parse" ? isRepo : diff);
+  // `git diff --raw -z` records: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0".
+  const raw = (...rows: [string, string, string, string][]) => rows.map(([st, from, to, path]) =>
+    `:${from} ${to} ${"a".repeat(40)} ${"b".repeat(40)} ${st}\0${path}\0`).join("");
 
   it("computes the A/M/D set from git diff and streams each into one commit (github)", async () => {
     const forgePutBlob = vi.fn(async (_s, _r, _c) => ({ sha: `blob-${forgePutBlob.mock.calls.length}` }));
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c9", url: "https://forge/c9" }));
-    const git = gitWith("true\n",
-      "A\tadded.ts\nM\tchanged/mod.ts\nD\tremoved.ts\nT\ttypechg.ts\n");
+    const git = gitWith("true\n", raw(
+      ["A", "000000", "100644", "added.ts"], ["M", "100644", "100644", "changed/mod.ts"],
+      ["D", "100644", "000000", "removed.ts"], ["T", "120000", "100644", "typechg.ts"]));
     const e = env({ git });
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), e);
     const res = await tools.forgeDeliver({
@@ -541,7 +545,7 @@ describe("forge_deliver (#118)", () => {
     // dir resolved inside cwd; diff run against base..HEAD
     expect(e.resolvePath).toHaveBeenCalledWith("/work", "sub/worktree");
     expect(git).toHaveBeenCalledWith(
-      ["diff", "--name-status", "--no-renames", "main..HEAD"], "/work/sub/worktree");
+      ["diff", "--raw", "--no-renames", "-z", "main..HEAD"], "/work/sub/worktree");
     // three files read (A, M, T), one delete
     expect(forgePutBlob).toHaveBeenCalledTimes(3);
     const [, ref, spec] = forgeCommitChanges.mock.calls[0] as unknown as [string, unknown, {
@@ -549,10 +553,10 @@ describe("forge_deliver (#118)", () => {
     }];
     expect(ref).toEqual({ owner: "fork", name: "r" });
     expect(spec.changes).toEqual([
-      { path: "added.ts", blobSha: "blob-1" },
-      { path: "changed/mod.ts", blobSha: "blob-2" },
+      { path: "added.ts", blobSha: "blob-1", mode: "100644" },
+      { path: "changed/mod.ts", blobSha: "blob-2", mode: "100644" },
       { path: "removed.ts", deleted: true },
-      { path: "typechg.ts", blobSha: "blob-3" },
+      { path: "typechg.ts", blobSha: "blob-3", mode: "100644" },
     ]);
     // the modified file's bytes were read from inside the resolved repo dir,
     // through the one-shot resolve+read choke point
@@ -562,7 +566,8 @@ describe("forge_deliver (#118)", () => {
   it("streams gitlab deliveries as inline base64 with no blob uploads", async () => {
     const forgePutBlob = vi.fn();
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u" }));
-    const git = gitWith("true\n", "A\tnew.txt\nD\tgone.txt\n");
+    const git = gitWith("true\n", raw(
+      ["A", "000000", "100755", "new.txt"], ["D", "100644", "000000", "gone.txt"]));
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }), env({ git }));
     await tools.forgeDeliver({
       service: "gitlab", owner: "agent-1", repo: "r", dir: ".", base: "main", branch: "b", message: "m",
@@ -572,7 +577,7 @@ describe("forge_deliver (#118)", () => {
       changes: unknown[];
     }];
     expect(spec.changes).toEqual([
-      { path: "new.txt", content: b64("BYTES(/work/./new.txt)") },
+      { path: "new.txt", content: b64("BYTES(/work/./new.txt)"), mode: "100755" },
       { path: "gone.txt", deleted: true },
     ]);
   });
@@ -580,7 +585,8 @@ describe("forge_deliver (#118)", () => {
   it("delivers a large change set as many blob uploads but a single commit", async () => {
     const forgePutBlob = vi.fn(async () => ({ sha: "b" }));
     const forgeCommitChanges = vi.fn(async () => ({ sha: "c1", url: "u" }));
-    const diff = Array.from({ length: 60 }, (_, i) => `A\tf${i}.bin`).join("\n") + "\n";
+    const diff = raw(...Array.from({ length: 60 }, (_, i) =>
+      ["A", "000000", "100644", `f${i}.bin`] as [string, string, string, string]));
     const tools = makeTools(managerWith({ forgePutBlob, forgeCommitChanges }),
       env({ git: gitWith("true\n", diff) }));
     await tools.forgeDeliver({
@@ -604,7 +610,7 @@ describe("forge_deliver (#118)", () => {
   it("errors when there are no changes between base and HEAD", async () => {
     const forgeCommitChanges = vi.fn();
     const tools = makeTools(managerWith({ forgeCommitChanges }),
-      env({ git: gitWith("true\n", "\n") }));
+      env({ git: gitWith("true\n", "") }));
     const res = await tools.forgeDeliver({
       owner: "fork", repo: "r", dir: ".", base: "main", branch: "b", message: "m",
     });
@@ -620,5 +626,217 @@ describe("forge_deliver (#118)", () => {
       owner: "fork", repo: "r", dir: "/etc", base: "main", branch: "b", message: "m",
     });
     expect(res).toEqual({ error: expect.stringContaining("escapes the sandbox") });
+  });
+});
+
+describe("forge_merge_base (#156)", () => {
+  const BASE = "b".repeat(40);
+  const HEAD = "a".repeat(40);
+  const result = {
+    sha: "m1", url: "u", parents: [HEAD, BASE], treeSha: "tree1",
+    base: "o/r:main", pullRequest: 7, partialCheck: false,
+  };
+  const plan = { parents: [HEAD, BASE], base: "o/r:main", pullRequest: 7, partialCheck: false };
+  // `git diff --raw -z` records: ":<old> <new> <oldsha> <newsha> <status>\0<path>\0".
+  const raw = (...recs: [string, string, string, string][]) =>
+    recs.map(([o, n, st, path]) => `:${o} ${n} ${"1".repeat(40)} ${"2".repeat(40)} ${st}\0${path}\0`).join("");
+  const DIFF = raw(["100644", "100644", "M", "pr.ts"], ["100644", "000000", "D", "old.ts"],
+    ["100644", "100755", "M", "run.sh"]);
+  function setup(over: { status?: string; ancestor?: boolean; diff?: string; tree?: string; base?: string | null } = {}) {
+    const git = vi.fn(async (args: string[]) => {
+      if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") return "true\n";
+      if (args[0] === "status") return over.status ?? "";
+      if (args[0] === "rev-parse" && args[1] === "--verify") {
+        if (over.base === null) throw new Error("exit 1");
+        return `${over.base ?? BASE}\n`;
+      }
+      if (args[0] === "rev-parse" && args[1] === "HEAD^{tree}") return `${over.tree ?? "tree1"}\n`;
+      if (args[0] === "merge-base") {
+        if (over.ancestor === false) throw new Error("exit 1");
+        return "";
+      }
+      if (args[0] === "diff") return over.diff ?? DIFF;
+      throw new Error(`unexpected git ${args.join(" ")}`);
+    });
+    const order: string[] = [];
+    const forgePutBlob = vi.fn(async () => { order.push("blob"); return { sha: "blob1" }; });
+    const forgeMergeBaseCheck = vi.fn(async () => { order.push("check"); return plan; });
+    const forgeMergeBase = vi.fn(async () => { order.push("merge"); return result; });
+    const e: ForgeEnv = {
+      cwd: () => "/work",
+      readInside: vi.fn(async () => Buffer.from("x")),
+      resolvePath: vi.fn((root: string, target: string) => `${root}/${target}`),
+      git,
+    };
+    const tools = makeTools(
+      { client: () => ({ forgePutBlob, forgeMergeBase, forgeMergeBaseCheck }) } as never, e);
+    return { tools, git, forgePutBlob, forgeMergeBase, forgeMergeBaseCheck, order };
+  }
+  const args = {
+    owner: "fork-acct", repo: "r", dir: "wt", base: "upstream/main", branch: "feat",
+  };
+
+  it("dry-runs with paths only BEFORE any upload, then merges with modes, pinned to the planned head", async () => {
+    const { tools, git, forgeMergeBase, forgeMergeBaseCheck, order } = setup();
+    const res = await tools.forgeMergeBase({
+      ...args, baseBranch: "main", message: "merge", resolved: ["x.ts"], allowPartialCheck: true,
+    });
+    expect(res).toEqual({ ...result, localTreeSha: "tree1", treeMatchesLocal: true });
+    expect(git).toHaveBeenCalledWith(
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", "upstream/main^{commit}"], "/work/wt");
+    expect(git).toHaveBeenCalledWith(["merge-base", "--is-ancestor", BASE, "HEAD"], "/work/wt");
+    expect(git).toHaveBeenCalledWith(["diff", "--raw", "--no-renames", "-z", `${BASE}..HEAD`], "/work/wt");
+    expect(order).toEqual(["check", "blob", "blob", "merge"]);
+    const common = { branch: "feat", baseSha: BASE, base: "main", message: "merge", resolved: ["x.ts"], allowPartialCheck: true };
+    expect(forgeMergeBaseCheck).toHaveBeenCalledWith("github", { owner: "fork-acct", name: "r" },
+      { ...common, paths: ["pr.ts", "old.ts", "run.sh"], deleted: ["old.ts"] });
+    expect(forgeMergeBase).toHaveBeenCalledWith("github", { owner: "fork-acct", name: "r" }, {
+      ...common, headSha: HEAD,
+      changes: [
+        { path: "pr.ts", blobSha: "blob1", mode: "100644" }, { path: "old.ts", deleted: true },
+        { path: "run.sh", blobSha: "blob1", mode: "100755" },
+      ],
+    });
+  });
+
+  it("keeps a caller-pinned headSha as given", async () => {
+    const { tools, forgeMergeBase, forgeMergeBaseCheck } = setup();
+    await tools.forgeMergeBase({ ...args, headSha: "c".repeat(40) });
+    expect((forgeMergeBaseCheck.mock.calls[0] as unknown[])[2]).toMatchObject({ headSha: "c".repeat(40) });
+    expect((forgeMergeBase.mock.calls[0] as unknown[])[2]).toMatchObject({ headSha: "c".repeat(40) });
+  });
+
+  it("a refused dry run uploads nothing and writes nothing", async () => {
+    const { tools, forgePutBlob, forgeMergeBase, forgeMergeBaseCheck } = setup();
+    forgeMergeBaseCheck.mockRejectedValueOnce(new Error("API 409: merge_incomplete lost.ts"));
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("lost.ts") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("refuses a base that does not resolve (or reads as an option), uploading nothing", async () => {
+    for (const base of [null, "not-a-sha"]) {
+      const { tools, forgePutBlob, forgeMergeBaseCheck } = setup({ base });
+      expect(await tools.forgeMergeBase({ ...args, base: "--output=/tmp/x" }))
+        .toEqual({ error: expect.stringContaining("does not name a commit") });
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a symlink or submodule in the diff before any check or upload", async () => {
+    for (const mode of ["120000", "160000"]) {
+      const { tools, forgePutBlob, forgeMergeBaseCheck } = setup({
+        diff: raw(["100644", "100644", "M", "pr.ts"], ["000000", mode, "A", "link"]),
+      });
+      expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("link") });
+      expect(forgePutBlob).not.toHaveBeenCalled();
+      expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    }
+  });
+
+  it("warns when the forge's tree differs from the local merge tree", async () => {
+    const { tools } = setup({ tree: "other" });
+    const res = await tools.forgeMergeBase(args) as { treeMatchesLocal: boolean; warning: string };
+    expect(res.treeMatchesLocal).toBe(false);
+    expect(res.warning).toMatch(/differs from the local/);
+  });
+
+  it("refuses a HEAD that does not contain the base, uploading nothing", async () => {
+    const { tools, forgePutBlob, forgeMergeBase } = setup({ ancestor: false });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("does not contain") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("refuses uncommitted tracked changes, uploading nothing", async () => {
+    const { tools, forgePutBlob } = setup({ status: " M pr.ts\n" });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("uncommitted") });
+    expect(forgePutBlob).not.toHaveBeenCalled();
+  });
+
+  it("refuses an empty diff", async () => {
+    const { tools, forgeMergeBase, forgeMergeBaseCheck } = setup({ diff: "" });
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: expect.stringContaining("no changes") });
+    expect(forgeMergeBaseCheck).not.toHaveBeenCalled();
+    expect(forgeMergeBase).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a client error as {error}", async () => {
+    const { tools, forgeMergeBase } = setup();
+    forgeMergeBase.mockRejectedValueOnce(new Error("does not support forge_merge_base"));
+    expect(await tools.forgeMergeBase(args)).toEqual({ error: "does not support forge_merge_base" });
+  });
+});
+
+describe("contactOperator", () => {
+  it("sends via the client and relays the result", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "notify" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    const res = await tools.contactOperator({ subject: "s", body: "b" });
+    expect(sendOutbound).toHaveBeenCalledWith({ subject: "s", body: "b" });
+    expect(res).toMatchObject({ id: "OUT1" });
+  });
+
+  it("mode ask appends non-blocking guidance naming the outbound id", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "ask" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    const res = await tools.contactOperator({ subject: "s", body: "b", mode: "ask" });
+    expect((res as { next: string }).next).toContain("OUT1");
+    expect((res as { next: string }).next.toLowerCase()).toContain("continue");
+  });
+
+  it("sessionName is passed through", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "operator", mode: "notify" }));
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    await tools.contactOperator({ subject: "s", body: "b", sessionName: "triage" });
+    expect(sendOutbound).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionName: "triage" }));
+  });
+
+  it("the defaultContact option applies only when `to` is absent", async () => {
+    const sendOutbound = vi.fn(async () => ({ id: "OUT1", to: "mc-alt", mode: "notify" }));
+    const tools = makeTools(
+      makeManager(makeClient({ sendOutbound })), undefined, { defaultContact: "mc-alt" });
+    await tools.contactOperator({ subject: "s", body: "b" });
+    expect(sendOutbound).toHaveBeenLastCalledWith(expect.objectContaining({ to: "mc-alt" }));
+    await tools.contactOperator({ subject: "s", body: "b", to: "operator" });
+    expect(sendOutbound).toHaveBeenLastCalledWith(expect.objectContaining({ to: "operator" }));
+  });
+
+  it("API errors come back as clean {error} results", async () => {
+    const sendOutbound = vi.fn(async () => { throw new Error("API 429: rate limited"); });
+    const tools = makeTools(makeManager(makeClient({ sendOutbound })));
+    expect(await tools.contactOperator({ subject: "s", body: "b" })).toEqual({
+      error: "API 429: rate limited",
+    });
+  });
+});
+
+describe("waitForEmail replyTo filter", () => {
+  it("widens the lookback to 7 days for replyTo checks (late operator replies must not read as timedOut)", async () => {
+    const listEmails = vi.fn(async (opts: { since?: string }) => {
+      void opts;
+      return { emails: [] };
+    });
+    const tools = makeTools(makeManager(makeClient({ listEmails })));
+    await tools.waitForEmail({ replyTo: "OUT1", timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const replyToSince = Date.now() - Date.parse(listEmails.mock.calls[0]![0].since!);
+    expect(replyToSince).toBeGreaterThan(6.9 * 24 * 3_600_000);
+    await tools.waitForEmail({ timeoutSeconds: 0 }, { pollMs: 1, sleep: async () => {} });
+    const defaultSince = Date.now() - Date.parse(listEmails.mock.calls[1]![0].since!);
+    expect(defaultSince).toBeLessThan(16 * 60_000);
+  });
+
+  it("matches only the summary carrying the outbound id", async () => {
+    const listEmails = vi.fn(async () => ({ emails: [
+      { id: "e1", from: "x@y.z", subject: "other", receivedAt: "t" },
+      { id: "e2", from: "op@g.c", subject: "Re: q", receivedAt: "t", replyToOutboundId: "OUT1" },
+    ] }));
+    const tools = makeTools(makeManager(makeClient({ listEmails })));
+    const hit = await tools.waitForEmail(
+      { replyTo: "OUT1", timeoutSeconds: 1 }, { pollMs: 1, sleep: async () => {} },
+    );
+    expect(hit).toMatchObject({ id: "e2", untrusted: true });
   });
 });

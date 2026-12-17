@@ -114,10 +114,34 @@ export class AgentIdentityStack extends Stack {
         // holding the fleet key can then mint identities born with these
         // capabilities, so list only what every fleet-key holder may have.
         AUTO_CAPABILITIES: this.node.tryGetContext("autoCapabilities") ?? "",
+        // Outbound email caps (operator contact channel): per identity, plus
+        // a fleet-wide daily total so per-identity caps cannot be multiplied
+        // by minting identities.
+        OUTBOUND_HOURLY_LIMIT: this.node.tryGetContext("outboundHourlyLimit") ?? "10",
+        OUTBOUND_DAILY_LIMIT: this.node.tryGetContext("outboundDailyLimit") ?? "50",
+        OUTBOUND_FLEET_DAILY_LIMIT: this.node.tryGetContext("outboundFleetDailyLimit") ?? "200",
       },
     });
     table.grantReadWriteData(apiFn);
     bucket.grantRead(apiFn);
+    // Operator contact channel: the API sends as <agentId>@<domain>. SES
+    // authorizes SendEmail against the identity that COVERS the From domain:
+    // the exact domain when it is verified itself, or a verified PARENT via
+    // SES subdomain coverage — a deployment at agents.example.com whose
+    // operator verified only example.com sends against identity/example.com,
+    // and a grant naming just the subdomain is an AccessDenied in production
+    // (hit on first deploy). Grant every suffix domain of the mail domain:
+    // whichever one the operator verified is covered, and the others name no
+    // identity at all, so the extra ARNs grant nothing.
+    const mailLabels = props.domain.split(".");
+    const sesIdentityDomains = mailLabels
+      .map((_, i) => mailLabels.slice(i).join("."))
+      .filter((d) => d.includes("."));
+    apiFn.addToRolePolicy(new PolicyStatement({
+      actions: ["ses:SendEmail"],
+      resources: sesIdentityDomains.map(
+        (d) => `arn:aws:ses:${this.region}:${this.account}:identity/${d}`),
+    }));
 
     const httpApi = new HttpApi(this, "HttpApi", {
       defaultIntegration: new HttpLambdaIntegration("ApiInt", apiFn),

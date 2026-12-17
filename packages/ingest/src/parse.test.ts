@@ -57,3 +57,26 @@ describe("extractLinks", () => {
     expect(links).toEqual(["https://e.example/?a=1&amp;b=2"]);
   });
 });
+
+describe("reply headers", () => {
+  it("exposes inReplyTo and references", async () => {
+    const raw = Buffer.from([
+      "From: Op <op@example.com>",
+      "To: 482913@agents.example.com",
+      "Subject: Re: [agent 482913] q",
+      "Message-ID: <reply-1@mail.gmail.com>",
+      "In-Reply-To: <ses-abc@email.amazonses.com>",
+      "References: <ses-abc@email.amazonses.com>",
+      "", "answer: A",
+    ].join("\r\n"));
+    const parsed = await parseEmail(raw);
+    expect(parsed.inReplyTo).toBe("<ses-abc@email.amazonses.com>");
+    expect(parsed.references).toEqual(["<ses-abc@email.amazonses.com>"]);
+  });
+
+  it("defaults references to [] and inReplyTo to undefined", async () => {
+    const parsed = await parseEmail(RAW);
+    expect(parsed.inReplyTo).toBeUndefined();
+    expect(parsed.references).toEqual([]);
+  });
+});

@@ -3,8 +3,8 @@ import {
 } from "@agent-identity/api";
 import {
   sanitizeAttestedEvent,
-  type ActivityEvent, type CommitChange, type IssueSpec, type IssueUpdateSpec,
-  type RepoRef, type RepoVisibility,
+  type ActivityEvent, type CommitChange, type ForgeFile, type IssueSpec, type IssueUpdateSpec,
+  type MergeBaseCheckSpec, type MergeBaseSpec, type RepoRef, type RepoVisibility,
 } from "@agent-identity/shared";
 import type { Context } from "hono";
 import { Hono } from "hono";
@@ -41,6 +41,11 @@ interface Guarded {
   agent: AgentRecord;
   actor: Author;
 }
+
+/** The most paths one merge-base dry run may name: far above any merge a
+ *  client sends in practice (GitHub's compare lists at most 300 files), and
+ *  low enough to bound the work one request can ask for. */
+export const MERGE_CHECK_MAX_PATHS = 10_000;
 
 export function createProxyApp(deps: ProxyDeps): Hono {
   const app = new Hono();
@@ -167,10 +172,19 @@ export function createProxyApp(deps: ProxyDeps): Hono {
   const isBranch = (v: unknown): v is string =>
     isStr(v) && !v.includes("..") && !/[\\\u0000-\u001f\u007f]/.test(v) &&
     v.split("/").every((s) => s.length > 0 && s !== ".");
-  const isFiles = (v: unknown): v is { path: string; content: string }[] =>
+  // A pinned commit base (#137) reaches upstream URL paths (compare, commit
+  // reads), so it must be exactly a full lowercase hex commit SHA: no ref
+  // names, separators, dot segments or escapes. GitLab's start_sha also
+  // demands the full 40 characters.
+  const isSha = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+  // A file mode, when given, is a regular file's (#157). Symlinks (120000),
+  // submodules (160000) and anything else are refused before any write.
+  const isMode = (v: unknown): boolean => v === undefined || v === "100644" || v === "100755";
+  const isFiles = (v: unknown): v is ForgeFile[] =>
     Array.isArray(v) && v.length > 0 &&
     v.every((f) => isStr((f as { path?: unknown }).path) &&
-      typeof (f as { content?: unknown }).content === "string");
+      typeof (f as { content?: unknown }).content === "string" &&
+      isMode((f as { mode?: unknown }).mode));
   // A change is A/M (a pre-uploaded blobSha OR inline content) or a deletion.
   // File paths ride in the JSON body (tree entries / gitlab actions), never a
   // URL path, so the #94 owner/repo/branch URL hardening does not apply to
@@ -179,7 +193,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
     Array.isArray(v) && v.length > 0 &&
     v.every((c) => {
       const o = c as Record<string, unknown>;
-      if (!isStr(o.path)) return false;
+      if (!isStr(o.path) || !isMode(o.mode)) return false;
       if (o.deleted === true) return true;
       if (typeof o.blobSha === "string" && o.blobSha.length > 0) return true;
       return typeof o.content === "string";
@@ -199,7 +213,7 @@ export function createProxyApp(deps: ProxyDeps): Hono {
       { owner: b.owner as string, name: b.repo as string },
       {
         branch: b.branch as string, message: b.message as string,
-        files: b.files as { path: string; content: string }[],
+        files: b.files as ForgeFile[],
       },
       g.actor,
     ), async (r) => ({
@@ -510,6 +524,92 @@ export function createProxyApp(deps: ProxyDeps): Hono {
         ...(await visibilityStamp(g, [ref])),
       },
     }), (r) => ({ branch, mergeType: r.mergeType }));
+  });
+
+  // Bring a PR branch of the FORK up to date with its base by one two-parent
+  // merge commit (#156). `owner`/`repo` name the fork: the op writes a tree,
+  // a commit and a ref there, so it is fork-namespace-pinned (op.kind
+  // "merge_base", see policy.ts) and refused before the adapter is reached
+  // when aimed anywhere else. The adapter derives both parents itself;
+  // `baseSha` is required because the caller's changes were computed against
+  // it, and a base that moved since is refused there.
+  // Hand-resolved paths become commit trailers: one line each, so no line
+  // break or control character may ride in.
+  const isPathList = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.length <= 300
+    && v.every((p) => isStr(p) && !/[\u0000-\u001f\u007f]/.test(p));
+  // The fields the dry run and the write share; null when any is malformed.
+  const mergeFields = (b: Record<string, unknown> | undefined) => {
+    if (!b || !isName(b.owner) || !isName(b.repo) || !isBranch(b.branch) || !isSha(b.baseSha)
+      || (b.headSha !== undefined && !isSha(b.headSha))
+      || (b.base !== undefined && !isBranch(b.base))
+      || (b.message !== undefined && !isStr(b.message))
+      || (b.resolved !== undefined && !isPathList(b.resolved))
+      || (b.allowPartialCheck !== undefined && typeof b.allowPartialCheck !== "boolean")) {
+      return null;
+    }
+    return {
+      ref: { owner: b.owner, name: b.repo } as RepoRef,
+      spec: {
+        branch: b.branch, baseSha: b.baseSha,
+        ...(b.headSha !== undefined ? { headSha: b.headSha as string } : {}),
+        ...(b.base !== undefined ? { base: b.base as string } : {}),
+        ...(b.message !== undefined ? { message: b.message as string } : {}),
+        ...(b.resolved !== undefined ? { resolved: b.resolved as string[] } : {}),
+        ...(b.allowPartialCheck !== undefined ? { allowPartialCheck: b.allowPartialCheck as boolean } : {}),
+      },
+    };
+  };
+
+  // The read-only dry run of a merge (#156): the changed paths only, no
+  // content. A client runs it BEFORE uploading any blob, so a refusal writes
+  // nothing at all. Pinned like the merge itself; no attestation, since
+  // nothing is written.
+  app.post("/forge/:service/merge-base-check", async (c) => {
+    const g = guard(c);
+    if (g instanceof Response) return g;
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    const f = mergeFields(b);
+    if (!f || !Array.isArray(b!.paths) || b!.paths.length > MERGE_CHECK_MAX_PATHS || !b!.paths.every(isStr)
+      || (b!.deleted !== undefined && !(Array.isArray(b!.deleted) && b!.deleted.every(isStr)))) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    // A deletion names a path the merge changes; one outside `paths` would
+    // be checked as deleted while the merge never sends it.
+    const pathSet = new Set(b!.paths as string[]);
+    if (b!.deleted !== undefined && !(b!.deleted as string[]).every((d) => pathSet.has(d))) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const op: ForgeOp = { service: g.service, kind: "merge_base", owner: f.ref.owner, repo: f.ref.name };
+    const spec: MergeBaseCheckSpec = {
+      ...f.spec, paths: b!.paths as string[],
+      ...(b!.deleted !== undefined ? { deleted: b!.deleted as string[] } : {}),
+    };
+    return run(c, g, op, () => g.forge.mergeBaseCheck(f.ref, spec, g.actor));
+  });
+
+  app.post("/forge/:service/merge-base", async (c) => {
+    const g = guard(c);
+    if (g instanceof Response) return g;
+    const b = await c.req.json().catch(() => undefined) as Record<string, unknown> | undefined;
+    const f = mergeFields(b);
+    if (!f || !isChanges(b!.changes)) return c.json({ error: "invalid_request" }, 400);
+    const op: ForgeOp = { service: g.service, kind: "merge_base", owner: f.ref.owner, repo: f.ref.name };
+    const repo = `${f.ref.owner}/${f.ref.name}`;
+    const spec: MergeBaseSpec = { ...f.spec, changes: b!.changes as CommitChange[] };
+    return run(c, g, op, () => g.forge.mergeBase(f.ref, spec, g.actor), async (r) => ({
+      type: "forge_merge_base",
+      summary: `merged the base into ${repo}@${spec.branch}`,
+      detail: {
+        service: g.service, repo, branch: spec.branch, sha: r.sha, base: r.base,
+        pullRequest: r.pullRequest, partialCheck: r.partialCheck,
+        ...(await visibilityStamp(g, [f.ref])),
+      },
+      ref: r.url,
+    }), (r) => ({
+      branch: spec.branch, base: r.base, pullRequest: r.pullRequest,
+      parents: r.parents.join(","), partialCheck: r.partialCheck,
+    }));
   });
 
   app.post("/forge/:service/provision", async (c) => {

@@ -6,6 +6,10 @@ export interface ParsedEmail {
   text: string;
   html?: string;
   links: string[];
+  // Threading headers, verbatim (angle brackets included): the operator
+  // contact channel correlates replies against outbound Message-IDs.
+  inReplyTo?: string;
+  references: string[];
 }
 
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/g;
@@ -49,5 +53,9 @@ export async function parseEmail(raw: Buffer): Promise<ParsedEmail> {
     text,
     html,
     links: extractLinks(text, html),
+    inReplyTo: mail.inReplyTo,
+    references: mail.references === undefined
+      ? []
+      : Array.isArray(mail.references) ? mail.references : [mail.references],
   };
 }

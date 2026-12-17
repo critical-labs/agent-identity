@@ -4,7 +4,7 @@ import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { poolDir, savePoolProfile } from "@agent-identity/client";
 import { Command } from "commander";
 import { join } from "node:path";
-import { createAdminKey, createFleetKey, createMailbox, createViewerKey, listAgents, revokeAgent, tagAgent, untagAgent } from "./commands.js";
+import { createAdminKey, createFleetKey, createMailbox, createViewerKey, listAgents, listContacts, removeContact, revokeAgent, setContact, tagAgent, untagAgent } from "./commands.js";
 
 const table = process.env.AGENT_IDENTITY_TABLE;
 if (!table) {
@@ -91,6 +91,22 @@ agent.command("tag <agentId> <capability>").action(async (agentId: string, capab
 agent.command("untag <agentId> <capability>").action(async (agentId: string, capability: string) => {
   await untagAgent(ddb, table, agentId, capability);
   console.log(`untagged ${agentId} -${capability}`);
+});
+
+// Operator contact registry: the only addresses agents can email via
+// POST /outbound (the "operator contact channel").
+const contacts = program.command("contacts")
+  .description("operator contact registry — the only addresses agents can email via POST /outbound");
+contacts.command("set <slug> <email>").action(async (slug: string, email: string) => {
+  await setContact(ddb, table, slug, email);
+  console.log(`contact ${slug} → ${email}`);
+});
+contacts.command("list").action(async () => {
+  console.table(await listContacts(ddb, table));
+});
+contacts.command("rm <slug>").action(async (slug: string) => {
+  await removeContact(ddb, table, slug);
+  console.log(`removed contact ${slug}`);
 });
 
 await program.parseAsync();

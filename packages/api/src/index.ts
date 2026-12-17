@@ -2,6 +2,8 @@ export { AgentsRepo, type AgentRecord } from "./db/agents.js";
 export { EmailsRepo, type NewEmail } from "./db/emails.js";
 export { ActivityRepo, STATUS_FRESH_MS, type FleetAgent } from "./db/activity.js";
 export { NoncesRepo } from "./db/nonces.js";
+export { ContactsRepo, type ContactRecord } from "./db/contacts.js";
+export { OutboundRepo, type NewOutbound } from "./db/outbound.js";
 export { createApp, type Deps } from "./app.js";
 export { adminKeyAuth, signatureAuth } from "./auth.js";
 // The table schema code the dev server uses, for anything else that creates a

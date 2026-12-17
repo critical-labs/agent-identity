@@ -15,6 +15,9 @@ Ed25519 identity, and it holds the forge credentials server-side and executes
 - **`forge_fork`** — fork a source repo into the agent's own namespace.
 - **`forge_sync`** — fast-forward a branch of the agent's fork to its
   upstream (GitHub). Never creates a commit.
+- **`forge_merge_base`** — bring a pull request branch on the fork up to
+  date with its base when they conflict, as one two-parent merge commit
+  (GitHub). See [below](#bringing-a-pull-request-up-to-date).
 - **`forge_commit`** — create a commit. Authorship is set server-side to the
   calling identity; the request carries no author field, so it cannot be
   forged.
@@ -68,7 +71,7 @@ assignees, or a milestone needs triage access there: without it GitHub
 `warning` in the result.
 
 "No write to source" (for repo content) is enforced by a deterministic proxy
-policy that refuses any commit, blob, or sync whose target isn't the
+policy that refuses any commit, blob, sync, or merge whose target isn't the
 identity's fork namespace (it *won't*). Ideally the credential is also
 scoped so it *cannot* write upstream content — but once the GitHub
 credential is granted Issues: write on source repos (above), and especially
@@ -99,6 +102,112 @@ level); `merge` is kept in the type only so that, should a commit land
 between the check and the sync, the ledger records the merge GitHub made
 rather than hides it. GitLab has no equivalent and needs none: each identity
 forks into its own namespace, so a stale GitLab fork is simply re-forked.
+
+## File modes
+
+Forge commits write regular files only, as `100644` or `100755`; the proxy
+refuses a symlink (`120000`) or a submodule (`160000`) before any write.
+
+- **`forge_deliver`** reads each added or modified file's mode from the
+  local branch (`git diff --raw base..HEAD`) and sends it with the file, so
+  an executable script lands as `100755`. A change of mode alone, with the
+  same content, is delivered too. A path that is a symlink or submodule in
+  the local branch is refused before any file is read or uploaded.
+- **The proxy** resolves each written file's mode as: the `mode` the request
+  gives, else the path's current mode on the branch, else `100644` for a
+  new path. So editing an executable file keeps it executable even when the
+  client sends no mode. A path that is currently a symlink, submodule or
+  directory on the branch is refused before any tree, commit or ref write.
+  If the proxy cannot tell a path's current mode (GitHub truncated the tree
+  listing, or a GitLab directory is too large to list), it refuses rather
+  than guess `100644`.
+- **The result** carries `modeChanges`: every path whose mode the commit
+  changed, as `{path, from, to}` (`from` is `null` for a new path; a new
+  `100644` file is not listed). A proxy that predates modes returns no
+  `modeChanges` and writes every file as `100644`. When the client asked
+  for a `100755` file and got no `modeChanges`, it adds a `warning` to the
+  result naming those files instead of reporting plain success.
+- **GitLab:** a new executable file is a `create` action with
+  `execute_filemode: true`; a mode change on an existing file is an
+  `update` plus a `chmod` action for the same path.
+
+## Bringing a pull request up to date
+
+A pull request branch that conflicts with its base cannot be fixed with
+`forge_sync` (it refuses any branch that is ahead, and every PR branch is)
+or with another `forge_deliver` (a single-parent commit leaves the merge base
+where it was, so the conflicts stay). **`forge_merge_base`** writes the merge
+commit the agent made locally, as the agent, with no force-push:
+
+1. In its worktree, the agent merges the base head into the PR branch,
+   resolves the conflicts and commits the merge.
+2. It calls `forge_merge_base` with `dir`, `base` (the git rev of the base
+   head it merged, such as `upstream/main`), the fork `owner`/`repo` and the
+   PR `branch`. The tool diffs `base..HEAD` and streams those files, as
+   `forge_deliver` does.
+3. The proxy derives both parents itself: the first is the branch's current
+   head on the fork, and the second is the current head of the base branch
+   of the open pull request from that branch on the fork's parent. Only pull
+   requests opened by the identity's own forge account (the account
+   `forge_open_pr` uses), whose head repo is the fork, count: on a public
+   repo anyone can open one from the fork's branch, and such a pull request
+   never picks the base. Its head branch must be the branch itself. This
+   also works for a fork owned by an organisation, where the pull requests
+   are opened by the bot account. The tree is the base head's tree plus the
+   agent's files, each with its mode, so executable files stay executable.
+
+Before uploading anything, the tool asks the proxy for a read-only dry run
+(`POST /forge/<service>/merge-base-check`) with the changed paths only (at
+most 10,000; any deleted path must be one of them). The dry run makes
+every check the merge makes; the merge itself checks again.
+So every refusal comes before anything is written:
+
+- The target is outside the fork namespace. The op is fork-pinned like a
+  commit.
+- The base moved since the agent merged. The agent fetches, merges again and
+  retries.
+- The branch moved, when the agent pinned `headSha`.
+- The repo is not a fork, or no open pull request of the identity's
+  account leaves the branch. For a fork of a fork, only pull requests into
+  the immediate parent are looked up, and the error says so. One page of
+  100 pull requests is read; if it is full, the call refuses rather than
+  report none (without `base`, it asks for `base`).
+- The branch is already up to date, or has no commits of its own.
+- The base head is not reachable from the fork. Run `forge_sync` on the
+  fork's base branch, then retry.
+- A path the merge writes is a symlink, submodule or directory in the base
+  tree. Forge commits write regular files only.
+- The merge would drop changes the pull request made: paths the agent did
+  not send, did not list in `resolved`, and whose base version differs. A
+  path both sides changed to the same content but with different file
+  modes counts too, since the merged tree would keep the base's mode, and
+  so does a path whose compare entry on either side names no blob, since
+  nothing shows the two sides match. This is a 409 `merge_incomplete`
+  naming the paths. Each one is either a deliberate "take theirs", which
+  belongs in `resolved`, or a mistake to send.
+- GitHub lists at most 300 files per compare, so on a larger merge the
+  check above would be partial, and a compare whose file list is missing
+  or not a list proves nothing. That is refused too (409
+  `merge_incomplete`) unless the caller passes `allowPartialCheck: true`;
+  the result's `partialCheck` then says the check was partial.
+- The `message` already carries `Resolved-by-hand:` lines. Only the proxy
+  writes those trailers, from `resolved`, so a reviewer can trust them.
+
+The ref update is never forced, so a push that lands at the same moment
+fails instead of being merged over. Files listed in `resolved` are recorded
+as `Resolved-by-hand: <path>` trailers.
+
+The result returns both parents, the forge's `treeSha` and `partialCheck`.
+The MCP tool compares that tree with the local `HEAD^{tree}` and sets
+`treeMatchesLocal`.
+
+Two limits apply:
+
+- **Workflow files.** If the base side changed files under
+  `.github/workflows/`, GitHub refuses the write unless the commit
+  credential has the workflow permission. The error says so; the operator
+  grants it, because the proxy cannot work around it.
+- **GitLab** is not supported yet and is refused before any call.
 
 ## Why GitLab beats GitHub for agents
 
