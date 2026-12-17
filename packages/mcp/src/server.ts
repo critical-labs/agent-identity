@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+// Throwaway line for a live forge_merge_base check; this branch is never merged.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";

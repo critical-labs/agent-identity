@@ -68,7 +68,7 @@ assignees, or a milestone needs triage access there: without it GitHub
 `warning` in the result.
 
 "No write to source" (for repo content) is enforced by a deterministic proxy
-policy that refuses any commit, blob, or sync whose target isn't the
+policy that refuses any commit, blob, or sync request whose target isn't the
 identity's fork namespace (it *won't*). Ideally the credential is also
 scoped so it *cannot* write upstream content — but once the GitHub
 credential is granted Issues: write on source repos (above), and especially
