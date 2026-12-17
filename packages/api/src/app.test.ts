@@ -1,6 +1,9 @@
 import { canonicalString, generateKeypair, sign } from "@agent-identity/shared";
+import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApp, type Deps } from "./app.js";
+import { AgentsRepo } from "./db/agents.js";
 import { InvalidCursorError } from "./db/emails.js";
 import type { NoncesRepo } from "./db/nonces.js";
 
@@ -197,6 +200,117 @@ describe("app", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ agentId: "482913", address: "482913@d", capabilities: [] });
     expect(deps.activity.putEvent).not.toHaveBeenCalled();
+  });
+
+  describe("POST /register is idempotent over HTTP (#7)", () => {
+    // The real AgentsRepo over an in-memory table that keeps DynamoDB's
+    // all-or-nothing attribute_not_exists rule, so these pin the route AND the
+    // repo path it relies on: a second call with the same key must come back
+    // 200 with the same identity, never 4xx/5xx and never a second identity.
+    function realRepoDeps() {
+      const items = new Map<string, Record<string, unknown>>();
+      const key = (k: { PK: unknown; SK: unknown }) => `${String(k.PK)}|${String(k.SK)}`;
+      items.set(key({ PK: `FLEET#${createHash("sha256").update("fk").digest("hex")}`, SK: "FLEET" }),
+        { PK: "FLEET", SK: "FLEET" });
+      let transactions = 0;
+      // Set to make the next transaction find its ADDR# key already taken by
+      // another identity, as when two keys draw the same random id.
+      let collide = false;
+      const ddb = {
+        async send(cmd: unknown) {
+          await Promise.resolve(); // yield, so concurrent requests interleave
+          if (cmd instanceof GetCommand) {
+            const k = cmd.input.Key as { PK: unknown; SK: unknown };
+            return { Item: items.get(key(k)) };
+          }
+          if (cmd instanceof TransactWriteCommand) {
+            transactions++;
+            const puts = (cmd.input.TransactItems ?? []).map((t) => {
+              if (!t.Put) throw new Error("unsupported transaction item");
+              return t.Put;
+            });
+            // As DynamoDB: a Put is refused only when it carries a condition
+            // that fails, and one refusal cancels the whole transaction. A
+            // Put without a condition overwrites. Any other condition is
+            // unsupported, so the fake cannot drift from the repo silently.
+            if (collide) {
+              collide = false;
+              const addr = puts.find((put) => String(put.Item?.PK).startsWith("ADDR#"))!.Item!;
+              items.set(key(addr as { PK: unknown; SK: unknown }), { ...addr, fingerprint: "someone-else" });
+            }
+            const refused = puts.some((put) => {
+              const item = put.Item as { PK: unknown; SK: unknown };
+              if (put.ConditionExpression === undefined) return false;
+              if (put.ConditionExpression !== "attribute_not_exists(PK)") {
+                throw new Error(`unsupported condition ${put.ConditionExpression}`);
+              }
+              return items.has(key(item));
+            });
+            if (refused) {
+              throw Object.assign(new Error("conditional check failed"),
+                { name: "TransactionCanceledException" });
+            }
+            for (const put of puts) items.set(key(put.Item as { PK: unknown; SK: unknown }), put.Item!);
+            return {};
+          }
+          throw new Error(`unexpected command ${(cmd as object).constructor.name}`);
+        },
+      };
+      const deps = makeDeps({ autoCapabilities: ["github"] });
+      deps.agents = new AgentsRepo(ddb as never, "tbl", "agents.example.com");
+      return {
+        deps, transactions: () => transactions, items,
+        collideNextAddress: () => { collide = true; },
+      };
+    }
+
+    async function registerOnce(app: ReturnType<typeof createApp>) {
+      const req = signed("POST", "/register", JSON.stringify({ requestedCapabilities: ["github"] }));
+      const res = await app.request("/register", { ...req, headers: { ...req.headers, "x-fleet-key": "fk" } });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    }
+
+    it("two signed calls in turn both return 200 with identical bodies", async () => {
+      const { deps, transactions } = realRepoDeps();
+      const app = createApp(deps);
+      const first = await registerOnce(app);
+      const second = await registerOnce(app);
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(first.body).toMatchObject({ address: `${String(first.body.agentId)}@agents.example.com` });
+      expect(second.body).toEqual(first.body);
+      expect(transactions()).toBe(1);
+      expect(deps.activity.putEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("two concurrent calls both return 200 with identical bodies (the loser reads the winner)", async () => {
+      const { deps, transactions } = realRepoDeps();
+      const app = createApp(deps);
+      const [a, b] = await Promise.all([registerOnce(app), registerOnce(app)]);
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      expect(b.body).toEqual(a.body);
+      // Both passed the pre-check, so both tried to write; one transaction lost.
+      expect(transactions()).toBe(2);
+      expect(deps.activity.putEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("never takes over an address another identity holds: it retries with a new id", async () => {
+      const { deps, transactions, items, collideNextAddress } = realRepoDeps();
+      const app = createApp(deps);
+      collideNextAddress();
+      const first = await registerOnce(app);
+      const second = await registerOnce(app);
+      expect(first.status).toBe(200);
+      expect(second.body).toEqual(first.body);
+      expect(transactions()).toBe(2);
+      // The other identity keeps its address; ours points at our key.
+      const taken = [...items.values()].filter((it) => it.fingerprint === "someone-else");
+      expect(taken).toHaveLength(1);
+      expect(taken[0]!.PK).not.toBe(`ADDR#${String(first.body.agentId)}`);
+      const ours = items.get(`ADDR#${String(first.body.agentId)}|ADDR`)?.fingerprint;
+      expect(items.get(`AGENT#${String(ours)}|AGENT`)?.agentId).toBe(first.body.agentId);
+    });
   });
 
   it("GET /me returns caller identity", async () => {
