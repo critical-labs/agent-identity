@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CommitSigner, type CredentialStore, ForgeError } from "./forge.js";
 import { GithubForge } from "./github.js";
 import { FIX_KEY } from "./sshsig.fixture.js";
@@ -13,6 +13,38 @@ const actor = { name: "482913", email: "482913@agents.example" };
 
 type FakeRoute = { status?: number; json?: unknown; text?: string; headers?: Record<string, string> };
 
+/** How the fake answers a recursive tree read (#164): "auto" builds it from
+ *  the per-directory routes, as GitHub would; "truncated" answers with
+ *  `truncated: true`, forcing the per-directory fallback. */
+let recursiveMode: "auto" | "truncated" = "auto";
+
+type Listing = { truncated?: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+
+/** The recursive listing GitHub would give for `sha`, from the fixture's
+ *  per-directory routes. A sub-tree the fixture does not route makes the
+ *  answer `truncated`, so the fake never invents "new file". */
+function recursiveListing(
+  routes: Record<string, FakeRoute | FakeRoute[]>, prefix: string, sha: string,
+): FakeRoute | undefined {
+  const root = routes[`GET ${prefix}${sha}`];
+  if (!root || Array.isArray(root) || root.status) return root as FakeRoute | undefined;
+  let truncated = recursiveMode === "truncated" || (root.json as Listing).truncated === true;
+  const tree: Listing["tree"] = [];
+  const walk = (listing: Listing, dir: string) => {
+    for (const e of listing.tree) {
+      const path = `${dir}${e.path}`;
+      tree.push({ ...e, path });
+      if (e.type !== "tree") continue;
+      const sub = routes[`GET ${prefix}${e.sha}`] as FakeRoute | undefined;
+      if (!sub || sub.status) { truncated = true; continue; }
+      if ((sub.json as Listing).truncated) truncated = true;
+      walk(sub.json as Listing, `${path}/`);
+    }
+  };
+  walk(root.json as Listing, "");
+  return { json: { sha, truncated, tree: truncated ? tree.slice(0, 1) : tree } };
+}
+
 /** fetch fake: responds per "METHOD url" from a routing table; records calls.
  *  An array value answers in sequence (last entry repeats) — for endpoints
  *  whose response changes between calls, e.g. a ref that appears mid-flow. */
@@ -21,7 +53,8 @@ function makeFetch(routes: Record<string, FakeRoute | FakeRoute[]>) {
   const fn = vi.fn(async (url: string, init: RequestInit = {}) => {
     calls.push({ url, init });
     const key = `${init.method ?? "GET"} ${url}`;
-    const entry = routes[key];
+    const rec = /^GET (.*\/git\/trees\/)([^/?]+)\?recursive=1$/.exec(key);
+    const entry = routes[key] ?? (rec ? recursiveListing(routes, rec[1]!, rec[2]!) : undefined);
     const route = Array.isArray(entry)
       ? (entry.length > 1 ? entry.shift() : entry[0])
       : entry;
@@ -990,7 +1023,9 @@ describe("GithubForge.repoVisibility", () => {
   });
 });
 
-describe("GithubForge file modes (#157)", () => {
+describe.each(["auto", "truncated"] as const)("GithubForge file modes (#157), recursive read: %s", (mode) => {
+  beforeEach(() => { recursiveMode = mode; });
+  afterEach(() => { recursiveMode = "auto"; });
   // tree0 is the branch head's root tree: bin/ (a tree), run.sh (100755),
   // plain.txt (100644), link (a symlink), vendor/lib (a submodule).
   const trees = {
@@ -1097,7 +1132,7 @@ describe("GithubForge file modes (#157)", () => {
     const result = await forge.commitChanges(ref, {
       branch: "main", message: "m", changes: [{ path: "link", deleted: true }],
     }, actor);
-    expect(calls.some((c) => /\/git\/trees\/tree0$/.test(c.url))).toBe(false);
+    expect(calls.some((c) => /\/git\/trees\/tree0(\?|$)/.test(c.url))).toBe(false);
     expect(result.modeChanges).toEqual([]);
   });
 
@@ -1158,5 +1193,145 @@ describe("GithubForge file modes (#157)", () => {
       branch: "feat-x", message: "m", changes: [{ path: "run.sh", blobSha: "b" }],
     }, actor);
     expect(treeEntries(calls)).toEqual([{ path: "run.sh", mode: "100755", type: "blob", sha: "b" }]);
+  });
+
+  it("refuses a file replacing a directory in one delivery, naming the reason, before any write (#164)", async () => {
+    const { fn, calls } = makeFetch(routes);
+    const forge = new GithubForge({ credentials, fetch: fn });
+    await expect(forge.commitChanges(ref, {
+      branch: "main", message: "m",
+      changes: [{ path: "bin/tool", deleted: true }, { path: "bin", blobSha: "b" }],
+    }, actor)).rejects.toMatchObject({
+      kind: "invalid",
+      message: expect.stringMatching(/replac.*directory bin.*one commit.*then/i),
+    });
+    expect(writes(calls)).toEqual([]);
+  });
+});
+
+describe("GithubForge mode lookup trusts only a listing marked complete (#164)", () => {
+  const ref = { owner: "o", name: "r" };
+  const base = {
+    [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
+    [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "tree0" } } },
+    [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
+    [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
+    [`PATCH ${B}/git/refs/heads/main`]: { json: {} },
+  };
+  const RUN = { path: "run.sh", mode: "100755", type: "blob", sha: "b-run" };
+  const send = (routes: Record<string, FakeRoute>) => {
+    const { fn, calls } = makeFetch(routes);
+    const result = new GithubForge({ credentials, fetch: fn }).commitChanges(ref, {
+      branch: "main", message: "m", changes: [{ path: "run.sh", blobSha: "b-new" }],
+    }, actor);
+    return { result, calls };
+  };
+  const writes = (calls: { init: RequestInit }[]) => calls.filter((c) => (c.init.method ?? "GET") !== "GET");
+  const posted = (calls: { url: string; init: RequestInit }[]) =>
+    JSON.parse(calls.find((c) => c.url.endsWith("/git/trees") && c.init.method === "POST")!
+      .init.body as string).tree;
+  // Each odd `truncated`: left out, null, the string "true", the number 1.
+  const odd: [string, Record<string, unknown>][] = [
+    ["missing", {}], ["null", { truncated: null }], ['"true"', { truncated: "true" }], ["1", { truncated: 1 }],
+  ];
+
+  it.each(odd)("recursive read with truncated %s and an empty tree: walks instead, keeping 100755",
+    async (_label, flag) => {
+      const { result, calls } = send({
+        ...base,
+        [`GET ${B}/git/trees/tree0?recursive=1`]: { json: { sha: "tree0", ...flag, tree: [] } },
+        [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", truncated: false, tree: [RUN] } },
+      });
+      const r = await result;
+      expect(posted(calls)).toEqual([{ path: "run.sh", mode: "100755", type: "blob", sha: "b-new" }]);
+      expect(r.modeChanges).toEqual([]);
+    });
+
+  it.each(odd)("walk with truncated %s and the name absent: refused, nothing written", async (_label, flag) => {
+    const { result, calls } = send({
+      ...base,
+      [`GET ${B}/git/trees/tree0?recursive=1`]: { json: { sha: "tree0", truncated: true, tree: [] } },
+      [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", ...flag, tree: [] } },
+    });
+    await expect(result).rejects.toMatchObject({ kind: "invalid", message: expect.stringMatching(/run\.sh/) });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it.each([["missing", {}], ["an object", { tree: { run: RUN } }], ["null", { tree: null }]] as const)(
+    "a tree list that is %s: the recursive read walks instead, and the walk refuses clearly",
+    async (_label, body) => {
+      const { result, calls } = send({
+        ...base,
+        [`GET ${B}/git/trees/tree0?recursive=1`]: { json: { sha: "tree0", truncated: false, ...body } },
+        [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", truncated: false, ...body } },
+      });
+      await expect(result).rejects.toMatchObject({
+        kind: "invalid", message: expect.stringMatching(/no tree entry list/),
+      });
+      expect(writes(calls)).toEqual([]);
+    });
+
+  it("a walk level not marked complete still answers a name it lists", async () => {
+    const { result, calls } = send({
+      ...base,
+      [`GET ${B}/git/trees/tree0?recursive=1`]: { json: { sha: "tree0", tree: [] } },
+      [`GET ${B}/git/trees/tree0`]: { json: { sha: "tree0", tree: [RUN] } },
+    });
+    await result;
+    expect(posted(calls)[0].mode).toBe("100755");
+  });
+});
+
+describe("GithubForge mode lookup request count (#164)", () => {
+  afterEach(() => { recursiveMode = "auto"; });
+  // A root tree with n directories d0..d(n-1), each holding one 100755 file.
+  const wide = (n: number) => {
+    const r: Record<string, FakeRoute> = {
+      [`GET ${B}/git/ref/heads/main`]: { json: { object: { sha: "head1" } } },
+      [`GET ${B}/git/commits/head1`]: { json: { tree: { sha: "root" } } },
+      [`GET ${B}/git/trees/root`]: { json: { sha: "root", truncated: false, tree:
+        Array.from({ length: n }, (_, i) => ({ path: `d${i}`, mode: "040000", type: "tree", sha: `t${i}` })) } },
+      [`POST ${B}/git/trees`]: { json: { sha: "tree1" } },
+      [`POST ${B}/git/commits`]: { json: { sha: "commit1", html_url: "u" } },
+      [`PATCH ${B}/git/refs/heads/main`]: { json: {} },
+    };
+    for (let i = 0; i < n; i++) {
+      r[`GET ${B}/git/trees/t${i}`] = { json: { sha: `t${i}`, truncated: false, tree: [
+        { path: "f", mode: "100755", type: "blob", sha: `b${i}` },
+      ] } };
+    }
+    return r;
+  };
+  const treeReads = async (n: number) => {
+    const { fn, calls } = makeFetch(wide(n));
+    await new GithubForge({ credentials, fetch: fn }).commitChanges({ owner: "o", name: "r" }, {
+      branch: "main", message: "m",
+      changes: Array.from({ length: n }, (_, i) => ({ path: `d${i}/f`, blobSha: `n${i}` })),
+    }, actor);
+    const body = JSON.parse(calls.find((c) => c.init.method === "POST" && c.url.endsWith("/git/trees"))!
+      .init.body as string) as { mode: string }[] & { tree: { mode: string }[] };
+    expect(body.tree.every((e) => e.mode === "100755")).toBe(true);
+    return calls.filter((c) => (c.init.method ?? "GET") === "GET" && c.url.includes("/git/trees/")).length;
+  };
+
+  it.each([1, 50, 300])("%i directories: one tree read in the normal case", async (n) => {
+    expect(await treeReads(n)).toBe(1);
+  });
+
+  it.each([[1, 3], [50, 52], [300, 302]])(
+    "%i directories, recursive listing truncated: falls back to the walk (%i reads)", async (n, reads) => {
+      recursiveMode = "truncated";
+      expect(await treeReads(n)).toBe(reads);
+    });
+
+  it("a failed recursive read fails the commit; it is never read as new files", async () => {
+    const { fn, calls } = makeFetch({
+      ...wide(2),
+      [`GET ${B}/git/trees/root?recursive=1`]: { status: 502, json: { message: "Server Error" } },
+    });
+    await expect(new GithubForge({ credentials, fetch: fn }).commitChanges({ owner: "o", name: "r" }, {
+      branch: "main", message: "m", changes: [{ path: "d0/f", blobSha: "n" }],
+    }, actor)).rejects.toBeInstanceOf(ForgeError);
+    expect(calls.filter((c) => (c.init.method ?? "GET") !== "GET")).toEqual([]);
   });
 });

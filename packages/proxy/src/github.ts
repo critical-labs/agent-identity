@@ -185,15 +185,30 @@ export class GithubForge implements Forge {
   }
 
   /** The current tree entry (mode + type) of each path under `rootTree`, or
-   *  null for a path that does not exist (#157). Walks one directory level
-   *  at a time with non-recursive reads, each tree read once, so a large
-   *  repo never depends on a recursive listing GitHub may truncate. A
-   *  truncated level that lacks the name proves nothing, so it is refused
-   *  rather than read as "new" (which would silently default to 100644). */
+   *  null for a path that does not exist (#157). One recursive read first
+   *  (#164): when GitHub lists the whole tree, every path is answered from
+   *  it, so the request count does not grow with the number of directories.
+   *  Only a listing GitHub marks truncated falls back to walking one
+   *  directory level at a time with non-recursive reads, each tree read
+   *  once, as GitHub's docs advise. A failed read throws, and a truncated
+   *  level that lacks the name proves nothing, so neither is ever read as
+   *  "new" (which would silently default to 100644). */
   private async currentEntries(
     r: string, rootTree: string, paths: string[], agentId: string,
   ): Promise<Map<string, { mode: string; type: string } | null>> {
-    type Listing = { truncated?: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+    type Listing = { truncated?: unknown; tree?: unknown };
+    type Entry = { path: string; mode: string; type: string; sha: string };
+    // Only a listing GitHub marks complete (`truncated: false`) with a real
+    // entry list is trusted to say a path is absent. A missing, null or
+    // other `truncated` is not proof of completeness (#164).
+    const entriesOf = (l: Listing): Entry[] | undefined => (Array.isArray(l.tree) ? l.tree as Entry[] : undefined);
+    const whole = await this.gh<Listing>(
+      "GET", `${r}/git/trees/${encodeURIComponent(rootTree)}?recursive=1`, agentId, undefined, true);
+    const wholeEntries = entriesOf(whole);
+    if (whole.truncated === false && wholeEntries) {
+      const byPath = new Map(wholeEntries.map((e) => [e.path, { mode: e.mode, type: e.type }]));
+      return new Map(paths.map((p) => [p, byPath.get(p) ?? null]));
+    }
     const listings = new Map<string, Promise<Listing>>();
     const list = (sha: string) => {
       let l = listings.get(sha);
@@ -211,11 +226,17 @@ export class GithubForge implements Forge {
       let found: { mode: string; type: string } | null = null;
       for (let i = 0; i < parts.length; i++) {
         const listing = await list(treeSha);
-        const e = listing.tree.find((t) => t.path === parts[i]);
+        const entries = entriesOf(listing);
+        if (!entries) {
+          throw new ForgeError("invalid",
+            `cannot determine the current mode of ${path}: github returned no tree entry list`, 422);
+        }
+        const e = entries.find((t) => t.path === parts[i]);
         if (!e) {
-          if (listing.truncated) {
+          if (listing.truncated !== false) {
             throw new ForgeError("invalid",
-              `cannot determine the current mode of ${path}: github truncated the tree listing`, 422);
+              `cannot determine the current mode of ${path}: github truncated the tree listing or `
+              + "did not mark it complete", 422);
           }
           break;
         }
@@ -244,6 +265,15 @@ export class GithubForge implements Forge {
     const out = entries.map((e) => {
       if (e.sha === null) return GithubForge.entry(e);
       const cur = current.get(e.path) ?? null;
+      // A file replacing a directory the same commit empties (#164): GitHub
+      // does not document whether one base_tree request may delete a/... and
+      // add a blob at a, so it is refused before any write, with the way out.
+      if (cur?.type === "tree" && entries.some((d) => d.sha === null && d.path.startsWith(`${e.path}/`))) {
+        throw new ForgeError("invalid",
+          `replacing the directory ${e.path} with a file in one commit is not supported: GitHub does not `
+          + `document such a tree. Deliver the deletions under ${e.path}/ in one commit, then the file `
+          + "in another", 422);
+      }
       if (cur && cur.mode !== "100644" && cur.mode !== "100755") {
         const what = cur.mode === "120000" ? "a symlink"
           : cur.mode === "160000" ? "a submodule"
@@ -717,7 +747,7 @@ export class GithubForge implements Forge {
     // blob is uploaded. Deletions need none.
     const deleted = new Set(spec.deleted ?? []);
     await this.withModes(r, baseTree,
-      spec.paths.filter((x) => !deleted.has(x)).map((path) => ({ path, sha: "0".repeat(40) })), actor.name);
+      spec.paths.map((path) => ({ path, sha: deleted.has(path) ? null : "0".repeat(40) })), actor.name);
     // The loss check is computed before any write, so refusing costs nothing.
     // "Take theirs" is expressible: list the path in `resolved`.
     const dropped = droppedPaths(prFiles, baseFiles, sent, new Set(resolved));
