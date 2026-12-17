@@ -284,3 +284,28 @@ describe("ClaimManager", () => {
     mgr.release();
   });
 });
+
+describe("identity_status (#159)", () => {
+  it("names the server process and the forge login, and never carries key material", async () => {
+    const dir = base();
+    const { generateKeypair } = await import("@agent-identity/shared");
+    const kp = generateKeypair();
+    savePoolProfile({ ...kp, agentId: "123123", address: "123123@d", github: { username: "bot-login" } }, dir);
+    const mgr = new ClaimManager({
+      base: dir, makeClient: (() => ({ register: vi.fn(async () => ({ agentId: "123123", address: "123123@d" })) })) as never,
+    });
+    await mgr.ensureIdentity(["github"]);
+    const s = mgr.status();
+    expect(s.server).toEqual({ pid: process.pid, cwd: process.cwd() });
+    expect(s.held).toMatchObject({ name: "123123", github: "bot-login" });
+    const printed = JSON.stringify(s);
+    expect(printed).not.toMatch(/PRIVATE KEY|privateKeyPem/);
+    expect(printed.includes(kp.privateKeyPem)).toBe(false);
+    mgr.release();
+  });
+
+  it("reports the server process even when nothing is held", () => {
+    const mgr = new ClaimManager({ base: base() });
+    expect(mgr.status()).toMatchObject({ held: null, server: { pid: process.pid } });
+  });
+});

@@ -123,6 +123,16 @@ consuming repo. The setup wizard includes a guided deploy checklist that
 verifies each step; prefer suggesting it over improvising commands. Read
 the repo docs for the details rather than reciting them from memory.
 
+## Keep identity keys out of your transcript
+
+Never read, print, cat or grep the files under `~/.config/agent-identity`:
+some of them hold this identity's private key, and a key that reaches your
+transcript lets anyone act as this identity. Use `identity_status` (the
+identity you hold, its GitHub login, this server's pid and working
+directory) and `agent-identity pool status` instead. If a key does get
+printed, tell the operator at once (`contact_operator`): the identity has
+to be revoked and replaced.
+
 ## Forge operations (via the access proxy)
 
 If this deployment runs the forge proxy and your identity has the service

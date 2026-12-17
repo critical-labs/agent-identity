@@ -6,7 +6,7 @@ import {
   adminKeyPath, disableGithub, enableGithub, readAdminKeyFile, resolveAdminApiUrl,
   resolveAdminKey, writeAdminKeyFile,
 } from "./admin.js";
-import { poolDir, savePoolProfile, type PoolProfile } from "./claims.js";
+import { identitiesDir, savePoolProfile, type PoolProfile } from "./claims.js";
 
 const base = () => mkdtempSync(join(tmpdir(), "aid-admin-"));
 
@@ -19,7 +19,7 @@ const profile = (agentId: string, github?: { username: string }): PoolProfile & 
 });
 
 const savedProfile = (dir: string, agentId: string) =>
-  JSON.parse(readFileSync(join(poolDir(dir), `${agentId}.json`), "utf8"));
+  JSON.parse(readFileSync(join(identitiesDir(dir), `${agentId}.json`), "utf8"));
 
 function fetchOk(body: unknown) {
   return vi.fn(async () => new Response(JSON.stringify(body), { status: 200 }));

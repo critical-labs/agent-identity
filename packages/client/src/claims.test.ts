@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  claimFromPool, claimSpecific, claimsDir, hasCapabilities, linkGithub, listPool, poolDir, poolStatus, savePoolProfile,
-  unlinkGithub, type PoolProfile,
+  claimFromPool, claimSpecific, claimsDir, hasCapabilities, identitiesDir, linkGithub, listPool,
+  poolStatus, savePoolProfile, unlinkGithub, type PoolProfile,
 } from "./claims.js";
 
 const base = () => mkdtempSync(join(tmpdir(), "aid-claims-"));
@@ -35,7 +35,7 @@ describe("pool primitives", () => {
   it("listPool skips corrupt profile files", () => {
     const dir = base();
     savePoolProfile(profile("111111"), dir);
-    writeFileSync(join(poolDir(dir), "bad.json"), "{nope");
+    writeFileSync(join(identitiesDir(dir), "bad.json"), "{nope");
     expect(listPool(dir).map((p) => p.name)).toEqual(["111111"]);
   });
 
@@ -56,7 +56,7 @@ describe("pool primitives", () => {
     const dir = base();
     savePoolProfile(profile("222222"), dir);
     linkGithub("222222", { username: "critical-agent-two", credentialRef: "op://x" }, dir);
-    const saved = JSON.parse(readFileSync(join(poolDir(dir), "222222.json"), "utf8"));
+    const saved = JSON.parse(readFileSync(join(identitiesDir(dir), "222222.json"), "utf8"));
     expect(saved.github).toEqual({ username: "critical-agent-two", credentialRef: "op://x" });
   });
 
@@ -69,7 +69,7 @@ describe("pool primitives", () => {
     const dir = base();
     savePoolProfile(profile("222222", { username: "critical-agent-two" }), dir);
     unlinkGithub("222222", dir);
-    const saved = JSON.parse(readFileSync(join(poolDir(dir), "222222.json"), "utf8"));
+    const saved = JSON.parse(readFileSync(join(identitiesDir(dir), "222222.json"), "utf8"));
     expect(saved.github).toBeUndefined();
     expect(saved.agentId).toBe("222222");
   });
@@ -183,6 +183,7 @@ describe("stale locks and status", () => {
       total: 3,
       free: 2,
       freeByCapability: { github: 1 },
+      legacyKeyFiles: 0,
     });
   });
 });
