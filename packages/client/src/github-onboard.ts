@@ -3,6 +3,8 @@
 // forced-author commits link to that account. This is an operator/onboarding
 // action — it uses the bot account's PAT (user scope), never exposed to agents.
 
+import { isGithubAccountEmailLink } from "@agent-identity/shared";
+
 export interface GithubEmail {
   email: string;
   primary?: boolean;
@@ -92,41 +94,10 @@ function isGithubSender(from: string): boolean {
 }
 
 // Link authenticity: the operator opens this link signed in as the bot
-// account, so it must (a) parse, (b) have origin exactly https://github.com —
-// no lookalike hosts, no http downgrade — and (c) sit under the bot account's
-// own /users/<login>/emails/ path. The path pin is the key defence: a
-// same-origin verification link for a DIFFERENT account
-// (https://github.com/users/<attacker>/emails/.../confirm_verification/...)
-// passes the origin check but would verify the attacker's address on click —
-// pinning to the resolved bot login rejects it. Raw C0/C1/DEL bytes are
-// rejected outright: new URL() accepts them in a path while still reporting the
-// github.com origin, but printed to a terminal they are ANSI escapes that can
-// rewrite the displayed line into an attacker URL (ingest decodes &#27;
-// entities into real ESC bytes). No legitimate GitHub link carries them.
-function isGithubVerificationLink(link: string, login: string): boolean {
-  if (!link.includes("confirm_verification")) return false;
-  if (/[\u0000-\u001f\u007f-\u009f]/.test(link)) return false;
-  try {
-    const url = new URL(link);
-    if (url.origin !== "https://github.com") return false;
-    // Reject percent-encoded path separators/dots. new URL() resolves LITERAL
-    // dot-segments but leaves %2f/%2e opaque, so a
-    // "…/emails/..%2f..%2fusers%2fattacker%2f…" link keeps the pinned prefix as
-    // literal text while GitHub, decoding server-side, could route it to
-    // another account's /emails/ path. No legitimate verification link carries
-    // encoded separators, so refusing them closes that traversal class.
-    if (/%2[ef]/i.test(url.pathname)) return false;
-    // Exact segment match on the resolved path — /users/<login>/emails/… —
-    // not a prefix test: the login segment must equal the bot login exactly
-    // (case-insensitive; GitHub logins are case-insensitive), so neither a
-    // different account (/users/<attacker>/…) nor a prefix extension
-    // (/users/<login>x/…) nor an empty login can satisfy it.
-    const seg = url.pathname.split("/"); // ["", "users", "<login>", "emails", …]
-    return seg[1] === "users" && seg[2]?.toLowerCase() === login.toLowerCase() && seg[3] === "emails";
-  } catch {
-    return false;
-  }
-}
+// account, so it must sit under that account's own /users/<login>/emails/
+// path, on exactly https://github.com. The check is shared with the agent
+// tool get_verification_link (#131): see isGithubAccountEmailLink.
+const isGithubVerificationLink = isGithubAccountEmailLink;
 
 /** Add the address to the bot account (if needed) and return the pending
  *  verification link from the agent's mailbox. The verification click itself is

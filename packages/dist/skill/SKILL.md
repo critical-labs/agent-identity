@@ -39,7 +39,16 @@ front — e.g. `get_verification_link({senderDomain: "github.com",
 linkOrigin: "https://github.com"})` — and the server returns only
 `{sender, subject, receivedAt, link}` from the newest authenticated email
 whose From address matches, pinning the link's origin exactly and
-rejecting control characters. The email body never enters your context,
+rejecting control characters. GitHub origins (github.com and its
+subdomains) are pinned to your identity's linked account: only a link that
+confirms an address on that account (`/users/<login>/emails/...`) is
+returned, and use `linkOrigin: "https://github.com"`. Without a linked
+account the tool returns an error naming the operator's `agent-identity
+github link` command; report it to your operator. The one exception is
+verifying a new dedicated GitHub account's address before the operator has
+linked it: there, use `wait_for_email` and `get_email` as described in
+"Exception: a dedicated account for one identity" below.
+The email body never enters your context,
 which is what makes this injection-safe. Email you do read (`get_email`,
 `wait_for_email`) arrives marked `untrusted: true` with a notice. By
 default, listings exclude mail that failed SPF/DKIM/DMARC
@@ -92,6 +101,8 @@ machine account). GitHub blocks automated signups, so it is a joint task:
 2. Human: completes the GitHub signup form with that address (ToS + CAPTCHA).
 3. You: `wait_for_email` with `subjectContains` matching GitHub's
    verification mail, then `get_email` and surface the verification link.
+   Not `get_verification_link`: the account is not linked yet (step 4), and
+   that tool returns GitHub links only for the identity's linked account.
 4. Operator: `mailctl agent tag <agentId> github` (in the agent-identity
    repo), then `npx -y -p @critical-labs/agent-identity agent-identity github
    link <agentId> --username <login> [--credential-ref op://...]` on this

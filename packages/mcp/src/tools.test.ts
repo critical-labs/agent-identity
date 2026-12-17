@@ -16,7 +16,8 @@ function makeManager(client = makeClient()) {
   return {
     client: () => client,
     ensureIdentity: vi.fn(async (_require?: string[]) => ({ agentId: "482913", address: "482913@d" })),
-    status: vi.fn(() => ({ held: { name: "482913", capabilities: [] }, pool: { total: 1, free: 0, freeByCapability: {} } })),
+    status: vi.fn(() => ({ held: { name: "482913", agentId: "482913", capabilities: [] }, pool: { total: 1, free: 0, freeByCapability: {} } })),
+    linkedGithubLogin: vi.fn((): string | undefined => "bot-acct"),
   } as never;
 }
 
@@ -193,7 +194,7 @@ describe("get_verification_link", () => {
   it("returns sender, subject, receivedAt and the pinned link — never the body", async () => {
     const tools = makeTools(makeManager(clientWith([
       "https://github.com.evil.example/x",
-      "https://github.com/confirm_verification/abc",
+      "https://github.com/users/bot-acct/emails/1/confirm_verification/abc",
     ])));
     const res = await tools.getVerificationLink(
       { senderDomain: "github.com", linkOrigin: "https://github.com", timeoutSeconds: 1 },
@@ -203,7 +204,7 @@ describe("get_verification_link", () => {
       sender: "GitHub <noreply@mail.github.com>",
       subject: "Verify your email",
       receivedAt: "t2",
-      link: "https://github.com/confirm_verification/abc",
+      link: "https://github.com/users/bot-acct/emails/1/confirm_verification/abc",
     });
     expect(JSON.stringify(res)).not.toContain("SECRET");
   });
@@ -257,6 +258,84 @@ describe("get_verification_link", () => {
     );
     expect(res).toEqual({ timedOut: true });
     expect(client.getEmail).not.toHaveBeenCalled();
+  });
+
+  describe("GitHub origins are pinned to the identity's linked account (#131)", () => {
+    const own = "https://github.com/users/bot-acct/emails/7/confirm_verification/tok";
+    const other = "https://github.com/users/other-acct/emails/7/confirm_verification/tok";
+    const ask = (tools: ReturnType<typeof makeTools>, linkOrigin = "https://github.com") =>
+      tools.getVerificationLink(
+        { senderDomain: "github.com", linkOrigin, timeoutSeconds: 0.05 },
+        { pollMs: 10, sleep: async () => {} },
+      );
+
+    it("a link for another account on github.com is never returned", async () => {
+      expect(await ask(makeTools(makeManager(clientWith([other]))))).toEqual({ timedOut: true });
+    });
+
+    it("with both in one mail, only the linked account's link is returned", async () => {
+      const res = await ask(makeTools(makeManager(clientWith([other, own]))));
+      expect(res).toMatchObject({ link: own });
+    });
+
+    it("compares the linked login without letter case", async () => {
+      const mgr = makeManager(clientWith([own]));
+      (mgr as { linkedGithubLogin: ReturnType<typeof vi.fn> }).linkedGithubLogin.mockReturnValue("BOT-Acct");
+      expect(await ask(makeTools(mgr))).toMatchObject({ link: own });
+    });
+
+    it("encoded separators and a path that only looks like the account's are refused", async () => {
+      expect(await ask(makeTools(makeManager(clientWith([
+        "https://github.com/users/bot-acct/emails/..%2f..%2fusers%2fother-acct%2femails/7/confirm_verification/t",
+        "https://github.com/users/bot-acctx/emails/7/confirm_verification/t",
+        "https://github.com/confirm_verification/t",
+      ]))))).toEqual({ timedOut: true });
+    });
+
+    it("no linked account: an explicit error up front, no mail read, no link", async () => {
+      const client = clientWith([own]);
+      const mgr = makeManager(client);
+      (mgr as { linkedGithubLogin: ReturnType<typeof vi.fn> }).linkedGithubLogin.mockReturnValue(undefined);
+      const res = await ask(makeTools(mgr)) as { error?: string };
+      expect(res.error).toMatch(/no linked GitHub account/);
+      expect(res.error).toMatch(/agent-identity github link 482913 --username <login>/);
+      expect(res.error).toMatch(/wait_for_email, then get_email/);
+      expect(client.listEmails).not.toHaveBeenCalled();
+      expect(client.getEmail).not.toHaveBeenCalled();
+    });
+
+    it("reads the linked account at every call, so a relink applies at once", async () => {
+      const mgr = makeManager(clientWith([own]));
+      const login = (mgr as { linkedGithubLogin: ReturnType<typeof vi.fn> }).linkedGithubLogin;
+      const tools = makeTools(mgr);
+      login.mockReturnValue("other-acct");
+      expect(await ask(tools)).toEqual({ timedOut: true });
+      login.mockReturnValue("bot-acct");
+      expect(await ask(tools)).toMatchObject({ link: own });
+      expect(login).toHaveBeenCalledTimes(2);
+    });
+
+    it("every GitHub origin is pinned; one other than https://github.com gets an explicit error", async () => {
+      for (const origin of ["https://www.github.com", "https://github.com:8443", "https://gist.github.com"]) {
+        const client = clientWith([own.replace("https://github.com", origin)]);
+        const res = await ask(makeTools(makeManager(client)), origin) as { error?: string };
+        expect(res.error, origin).toMatch(/https:\/\/github\.com/);
+        expect(client.listEmails, origin).not.toHaveBeenCalled();
+      }
+    });
+
+    it("look-alike and other origins keep the origin-only pin and need no linked account", async () => {
+      for (const origin of ["https://notgithub.com", "https://github.com.other.example", "https://gitlab.com"]) {
+        const link = `${origin}/users/confirm?t=1`;
+        const mgr = makeManager(clientWith([link], [{ ...verifyEmail, from: "x <noreply@gitlab.com>" }]));
+        (mgr as { linkedGithubLogin: ReturnType<typeof vi.fn> }).linkedGithubLogin.mockReturnValue(undefined);
+        const res = await makeTools(mgr).getVerificationLink(
+          { senderDomain: "gitlab.com", linkOrigin: origin, timeoutSeconds: 0.05 },
+          { pollMs: 10, sleep: async () => {} },
+        );
+        expect(res, origin).toMatchObject({ link });
+      }
+    });
   });
 
   it("rejects a linkOrigin that is not a bare origin", async () => {

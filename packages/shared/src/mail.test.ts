@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { isPinnedLink, matchesSenderDomain, sanitizeMailText, senderAddress, senderDomain } from "./mail.js";
+import {
+  isGithubAccountEmailLink, isGithubOrigin, isPinnedLink, matchesSenderDomain, sanitizeMailText, senderAddress, senderDomain,
+} from "./mail.js";
 
 // Control characters built by code point so this file itself stays free of
 // raw control bytes and invisible characters.
@@ -132,5 +134,62 @@ describe("sanitizeMailText", () => {
   it("leaves ordinary unicode text alone", () => {
     const plain = "hello world " + cp(0xe9, 0x2014, 0x65e5) + NL + TAB + "ok";
     expect(sanitizeMailText(plain)).toBe(plain);
+  });
+});
+
+describe("isGithubOrigin (#131)", () => {
+  it("github.com and its subdomains, however the origin is spelled", () => {
+    for (const o of [
+      "https://github.com", "https://GITHUB.COM", "https://GitHub.com", "https://github.com.",
+      "https://github.com:8443", "http://github.com", "https://www.github.com", "https://gist.github.com",
+    ]) {
+      expect(isGithubOrigin(o), o).toBe(true);
+    }
+  });
+
+  it("userinfo, look-alikes and other hosts are not GitHub", () => {
+    for (const o of [
+      "https://github.com@other.example", "https://notgithub.com", "https://github.com.other.example",
+      "https://githubxcom", "https://gitlab.com", "https://github.co", "not a url", "",
+    ]) {
+      expect(isGithubOrigin(o), o).toBe(false);
+    }
+  });
+});
+
+describe("isGithubAccountEmailLink (#131)", () => {
+  const good = "https://github.com/users/bot-acct/emails/123/confirm_verification/tok";
+
+  it("accepts the account's own link, comparing the login without letter case", () => {
+    expect(isGithubAccountEmailLink(good, "bot-acct")).toBe(true);
+    expect(isGithubAccountEmailLink(good, "Bot-Acct")).toBe(true);
+    expect(isGithubAccountEmailLink(good.replace("bot-acct", "BOT-ACCT"), "bot-acct")).toBe(true);
+  });
+
+  it("refuses another account, a prefix extension, an empty login and a different path", () => {
+    expect(isGithubAccountEmailLink(good.replace("bot-acct", "other"), "bot-acct")).toBe(false);
+    expect(isGithubAccountEmailLink(good.replace("bot-acct", "bot-acctx"), "bot-acct")).toBe(false);
+    expect(isGithubAccountEmailLink(good, "")).toBe(false);
+    expect(isGithubAccountEmailLink("https://github.com/confirm_verification/tok", "bot-acct")).toBe(false);
+    expect(isGithubAccountEmailLink("https://github.com/users/bot-acct/emails/123/other", "bot-acct")).toBe(false);
+  });
+
+  it("refuses encoded separators, look-alike origins, http and control characters", () => {
+    for (const l of [
+      "https://github.com/users/bot-acct/emails/..%2f..%2fusers%2fother%2femails/1/confirm_verification/t",
+      "https://github.com/users/bot-acct/emails/%2E%2E/confirm_verification/t",
+      "https://www.github.com/users/bot-acct/emails/1/confirm_verification/t",
+      "https://github.com.other.example/users/bot-acct/emails/1/confirm_verification/t",
+      "http://github.com/users/bot-acct/emails/1/confirm_verification/t",
+      `https://github.com/users/bot-acct/emails/1/confirm_verification/${String.fromCodePoint(0x1b)}]8`,
+    ]) {
+      expect(isGithubAccountEmailLink(l, "bot-acct"), l).toBe(false);
+    }
+  });
+
+  it("literal dot-segments resolve before the check, so they cannot reach another account", () => {
+    expect(isGithubAccountEmailLink(
+      "https://github.com/users/bot-acct/emails/../../other/emails/1/confirm_verification/t", "bot-acct",
+    )).toBe(false);
   });
 });

@@ -205,6 +205,20 @@ export class ClaimManager {
     return identity;
   }
 
+  /** The GitHub login the operator linked to the HELD identity (#131), read
+   *  from the pool at call time: a link, relink or unlink made while the
+   *  session runs applies at once, and the claimed in-memory copy is never
+   *  trusted for it. Throws NoIdentityError when nothing is held. */
+  linkedGithubLogin(): string | undefined {
+    if (!this.held) {
+      throw new NoIdentityError(this.initError ?? "no identity claimed for this session");
+    }
+    const name = this.held.claim.name;
+    const current = listPool(this.opts.base).find((p) => p.name === name);
+    const login = current?.profile.github?.username;
+    return typeof login === "string" && login !== "" ? login : undefined;
+  }
+
   status(): IdentityStatus {
     return {
       held: this.held

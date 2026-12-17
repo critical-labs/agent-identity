@@ -7,6 +7,8 @@ import {
 } from "@agent-identity/shared";
 import type { ClaimManager, IdentityStatus } from "./claim-manager.js";
 import { readInside, resolveInside } from "./sandbox.js";
+// #131: the GitHub account pin for get_verification_link.
+import { isGithubAccountEmailLink, isGithubOrigin } from "@agent-identity/shared";
 
 const execFileP = promisify(execFile);
 
@@ -281,6 +283,39 @@ export function makeTools(
       if (parsedOrigin !== args.linkOrigin) {
         return { error: `linkOrigin must be a bare origin — did you mean "${parsedOrigin}"?` };
       }
+      // GitHub origins (github.com and its subdomains) are pinned to the
+      // identity's linked account (#131): an email-verification link on the
+      // right origin can still confirm an address on ANOTHER account, so only
+      // a link under /users/<linked login>/emails/ is returned. The login is
+      // read now, from the held identity, never from the request.
+      let githubLogin: string | undefined;
+      if (isGithubOrigin(parsedOrigin)) {
+        if (parsedOrigin !== "https://github.com") {
+          return {
+            error: `linkOrigin ${parsedOrigin} is a GitHub origin; GitHub verification links are checked `
+              + `only on "https://github.com". Use that linkOrigin.`,
+          };
+        }
+        try {
+          githubLogin = manager.linkedGithubLogin();
+        } catch (err) {
+          return { error: (err as Error).message };
+        }
+        if (!githubLogin) {
+          const id = manager.status().held?.agentId ?? "<agentId>";
+          return {
+            error: `no linked GitHub account for identity ${id}: a GitHub verification link is returned only `
+              + "when it confirms an address on this identity's own linked account, so none can be checked "
+              + "and none is returned. The operator links the account with: npx -y -p "
+              + `@critical-labs/agent-identity agent-identity github link ${id} --username <login>. `
+              + "Verifying a new dedicated account's address before it is linked is the documented "
+              + "exception: use wait_for_email, then get_email, as the onboarding steps describe",
+          };
+        }
+      }
+      const login = githubLogin;
+      const accepted = (l: string) => isPinnedLink(l, args.linkOrigin)
+        && (login === undefined || isGithubAccountEmailLink(l, login));
       const pollMs = opts.pollMs ?? 5000;
       const doSleep = opts.sleep ?? sleep;
       const deadline = Date.now() + args.timeoutSeconds * 1000;
@@ -297,7 +332,7 @@ export function makeTools(
           const hit = emails.find(matches); // newest first
           if (hit) {
             const full = await manager.client().getEmail(hit.id);
-            const link = (full.links ?? []).find((l) => isPinnedLink(l, args.linkOrigin));
+            const link = (full.links ?? []).find(accepted);
             // Return the WHATWG-serialized form so the string callers see is
             // exactly the string that was validated.
             if (link) {
