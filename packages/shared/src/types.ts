@@ -223,3 +223,66 @@ export interface SyncResult {
   baseBranch: string;
   message: string;
 }
+
+/** Bring a pull request branch on the agent's FORK up to date with its base
+ *  by a real two-parent merge commit (forge_merge_base, #156). The proxy
+ *  derives both parents itself: the first is the branch's current head on
+ *  the fork, the second the current head of the base branch of the open PR
+ *  from this branch on the fork's parent repo. The caller only pins what it
+ *  merged against, and is refused when either moved. `changes` are the
+ *  caller's resolved files relative to `baseSha` (the same change items
+ *  commitChanges takes); the tree is the base head's tree plus them. */
+export interface MergeBaseSpec {
+  branch: string;
+  /** The base head the caller merged against; must equal the current head. */
+  baseSha: string;
+  changes: CommitChange[];
+  /** The branch head the caller merged against; refused when it moved. */
+  headSha?: string;
+  /** The PR's base branch name, only needed when several open PRs leave
+   *  this branch. */
+  base?: string;
+  /** Must not carry `Resolved-by-hand:` lines itself; use `resolved`. */
+  message?: string;
+  /** Paths resolved by hand; recorded as `Resolved-by-hand:` trailers. A PR
+   *  change the merge does not carry must be listed here or it is refused. */
+  resolved?: string[];
+  /** Write even when GitHub's 300-file compare cap cut the dropped-change
+   *  check short. Without it such a merge is refused. */
+  allowPartialCheck?: boolean;
+}
+
+/** The read-only dry run of a merge (#156): the same spec with the changed
+ *  paths only, no content. Run before any blob upload, so a refusal leaves
+ *  nothing behind on the fork. */
+export type MergeBaseCheckSpec = Omit<MergeBaseSpec, "changes"> & {
+  paths: string[];
+  /** Those of `paths` that the merge deletes: they need no mode check. */
+  deleted?: string[];
+};
+
+export interface MergeBaseCheckResult {
+  /** [branch head, base head]: the parents the merge would get. */
+  parents: string[];
+  /** "<owner>/<repo>:<branch>" of the base. */
+  base: string;
+  pullRequest: number;
+  /** True when a compare hit GitHub's 300-file cap (only with allowPartialCheck). */
+  partialCheck: boolean;
+}
+
+export interface MergeBaseResult {
+  sha: string;
+  url: string;
+  /** [branch head, base head], in that order, as the forge recorded them. */
+  parents: string[];
+  treeSha: string;
+  /** The base the branch was brought up to date with: "<owner>/<repo>:<branch>". */
+  base: string;
+  /** The open pull request whose base was merged. */
+  pullRequest: number;
+  /** True when the dropped-change check was cut short by the compare cap
+   *  and the caller allowed it; false when every changed file was checked. */
+  partialCheck: boolean;
+  warning?: string;
+}

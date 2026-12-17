@@ -56,7 +56,7 @@ describe("forkNamespacePolicy", () => {
   // slip in one cannot pass unnoticed behind the others' substring matches.
   it("names the refused kind in every fail-closed reason", () => {
     const p = forkNamespacePolicy();
-    for (const kind of ["commit", "blob", "sync"] as const) {
+    for (const kind of ["commit", "blob", "sync", "merge_base"] as const) {
       const d = p(gh, { service: "github", kind, owner: "anyone", repo: "r" });
       expect(d.allow, kind).toBe(false);
       expect((d as { reason: string }).reason.startsWith(`GitHub ${kind} blocked`), kind).toBe(true);
@@ -134,5 +134,24 @@ describe("forkNamespacePolicy", () => {
       .toEqual({ allow: true });
     expect(p(gl, { service: "gitlab", kind: "sync", owner: "someone-else", repo: "r" }))
       .toEqual({ allow: false, reason: expect.stringContaining("agent-482913") });
+  });
+
+  // A merge_base (#156) writes a tree, a commit and a ref on the named repo:
+  // a commit in all but parent count, pinned the same way.
+  it("pins a github merge_base to the fork owner and fails closed unconfigured", () => {
+    const p = forkNamespacePolicy({ githubForkOwner: "critical-agent-zero" });
+    expect(p(gh, { service: "github", kind: "merge_base", owner: "critical-labs", repo: "agent-identity" }))
+      .toEqual({ allow: false, reason: expect.stringContaining("critical-agent-zero") });
+    expect(p(gh, { service: "github", kind: "merge_base", owner: "Critical-Agent-Zero", repo: "agent-identity" }))
+      .toEqual({ allow: true });
+    const d = forkNamespacePolicy()(gh, { service: "github", kind: "merge_base", owner: "x", repo: "r" });
+    expect(d.allow).toBe(false);
+  });
+
+  it("allows a gitlab merge_base only in the identity's own namespace", () => {
+    const p = forkNamespacePolicy();
+    expect(p(gl, { service: "gitlab", kind: "merge_base", owner: "agent-482913", repo: "r" }))
+      .toEqual({ allow: true });
+    expect(p(gl, { service: "gitlab", kind: "merge_base", owner: "someone-else", repo: "r" }).allow).toBe(false);
   });
 });

@@ -301,5 +301,26 @@ server.registerTool(
   async (args) => json(await tools.forgeSync(args)),
 );
 
+server.registerTool(
+  "forge_merge_base",
+  {
+    description: "Bring a pull request branch on your fork up to date with its base when they conflict, as ONE real two-parent merge commit authored as this session's identity (no force, no rebase: reviews and CI history stay on the PR). First merge the base locally in `dir` and commit the merge (resolve conflicts, clean tracked tree). `base` is the git rev in `dir` of the base head you merged (e.g. upstream/main); the tool diffs base..HEAD and sends those files with their modes. The proxy derives both parents itself: the branch's current head on the fork, and the current head of the base branch of your own open PR from this branch (pass `baseBranch` when the branch has PRs into several bases). A read-only check runs before anything is uploaded, and refuses when the base moved since you merged (fetch, merge again), when `headSha` is given and the branch moved, when the branch is already up to date, has no own commits or has no open PR of yours (`baseBranch` picks one when several), when the base head is not reachable from the fork (run forge_sync on the fork's base branch), or when the merge would drop a change the PR made that you neither sent nor listed in `resolved` (a 409 naming the paths: send them, or list them in `resolved` if taking the base's version was intended). GitHub lists at most 300 files per compare; a larger merge is refused unless you pass allowPartialCheck: true, and the result's partialCheck says whether the check was partial. List files you resolved by hand in `resolved`; each becomes a `Resolved-by-hand:` trailer (do not write such lines in `message`). The result returns both parents, the forge's treeSha and treeMatchesLocal (vs local HEAD^{tree}). owner is the FORK owner. GitHub only. service defaults to github.",
+    inputSchema: {
+      service: z.string().optional(),
+      owner: z.string(),
+      repo: z.string(),
+      dir: z.string(),
+      base: z.string(),
+      branch: z.string(),
+      baseBranch: z.string().optional(),
+      headSha: z.string().optional(),
+      message: z.string().optional(),
+      resolved: z.array(z.string()).optional(),
+      allowPartialCheck: z.boolean().optional(),
+    },
+  },
+  async (args) => json(await tools.forgeMergeBase(args)),
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
